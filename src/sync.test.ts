@@ -5,7 +5,7 @@ import { isGoogleWorkspaceFile, reconcileSyncMeta, syncableDriveFile, syncablePa
 import type { HTTPResponse, PluginAPI, LocalSyncMeta, WorkspaceFile, SyncMeta } from "./types.ts";
 
 import { md5Hash } from "kiokuflow-sync-core/hash";
-import { workspaceInventory } from "./workspace.ts";
+import { readVerifiedFile, workspaceInventory } from "./workspace.ts";
 
 const local = (path: string, md5: string): WorkspaceFile => ({ path, md5, size: 1, createdTime: 0, modTime: 0, binary: false });
 const baseline = (md5 = "a"): LocalSyncMeta => ({ workspaceId: "p", lastUpdatedAt: "", files: { id: { name: "notes/a.md", md5Checksum: md5 } }, pathToId: { "notes/a.md": "id" } });
@@ -392,7 +392,7 @@ Deno.test("duplicate resolution previews all copies, archives only losers, and p
         assertEquals(url.searchParams.get("removeParents"), "root");
         moved.push(id); delete current.files[id]; return Promise.resolve(ok({ id }));
       }
-      if (url.searchParams.get("alt") === "media") return Promise.resolve(ok(id === "meta" ? current : `content of ${id}`));
+      if (url.searchParams.get("alt") === "media") return Promise.resolve(ok(id === "meta" ? writes.at(-1) ?? current : `content of ${id}`));
       const query = url.searchParams.get("q") ?? "";
       if (query.includes("_sync-meta.json")) return Promise.resolve(ok({ files: [{ id: "meta", name: "_sync-meta.json" }] }));
       if (/name\s*=\s*'trash'/.test(query)) return Promise.resolve(ok({ files: [{ id: "trash-id", name: "trash", mimeType: "application/vnd.google-apps.folder" }] }));
@@ -429,7 +429,7 @@ function forcePullFixture(initial: Record<string, string | ArrayBuffer>, remoteF
   const stored: Record<string, unknown> = { syncSnapshot: baseline() };
   const reads: string[] = [], writes: string[] = [], deleted: string[] = [];
   const hash = (content: string | ArrayBuffer) => md5Hash(new Uint8Array(typeof content === "string" ? new TextEncoder().encode(content).buffer : content));
-  const inventory = () => Promise.resolve([...contents].map(([path, content]) => ({ ...local(path, hash(content)), binary: typeof content !== "string" })));
+  const inventory = () => Promise.resolve([...contents].map(([path, content]) => ({ ...local(path, hash(content)), size: typeof content === "string" ? new TextEncoder().encode(content).length : content.byteLength, binary: typeof content !== "string" })));
   const currentRemote: SyncMeta = { lastUpdatedAt: "new", files: Object.fromEntries(Object.entries(remoteFiles).map(([id, file]) => [id, {
     name: file.path, md5Checksum: file.checksum === false ? "" : hash(file.content), mimeType: typeof file.content === "string" ? "text/markdown" : "image/png", modifiedTime: "new",
   }])) };
@@ -565,4 +565,68 @@ Deno.test("workspace migration keeps the source when an overwrite fails and retr
   test.files.update = update;
   await workspaceInventory(test.files);
   assertEquals(test.contents.get("KiokuFlow/a.md"), "legacy");
+});
+
+Deno.test("a replacement Drive ID is a change, never a deletion of the live path", () => {
+  const replacement = remote("new");
+  replacement.files.newId = replacement.files.id;
+  delete replacement.files.id;
+  const status = computeStatus([local("notes/a.md", "a")], baseline(), replacement);
+  assertEquals(status.remoteChanges, ["notes/a.md"]);
+  assertEquals(status.remoteDeletes, []);
+  assertEquals(computeStatus([local("notes/a.md", "edited")], baseline(), replacement).conflicts,
+    [{ path: "notes/a.md", remoteName: "notes/a.md", id: "newId", kind: "edit" }]);
+});
+
+Deno.test("a local rename cannot claim the path of an independently created Drive file", () => {
+  const current = remote();
+  current.files.other = { ...current.files.id, name: "b.md", md5Checksum: "other" };
+  const inventory = [local("b.md", "a")];
+  assertThrows(() => computeStatus(inventory, baseline(), current), Error, "Rename conflict");
+  assertThrows(() => planPush(inventory, baseline(), current), Error, "Rename conflict");
+});
+
+Deno.test("verified reads reject download placeholders and stale inventory even when lengths match", async () => {
+  for (const path of ["sample.docx", "sample.xlsx", "sample.zip"]) {
+    const bytes = new Uint8Array([80, 75, 0, 255]);
+    const test = forcePullFixture({ [path]: bytes.buffer }, {});
+    const [file] = await test.files.inventory();
+    const old = { ...test.files, read: async () => "" };
+    await assertRejects(() => readVerifiedFile(old, file), Error, "Cannot read");
+    const current = { ...old, readBase64: async () => btoa(String.fromCharCode(...bytes)) };
+    assertEquals(await readVerifiedFile(current, file), bytes.buffer);
+    await assertRejects(() => readVerifiedFile(current, { ...file, size: 3 }), Error, "Cannot verify");
+    await assertRejects(() => readVerifiedFile(current, { ...file, md5: "wrong" }), Error, "Cannot verify");
+  }
+});
+
+Deno.test("pull applies a changed Drive ID and rejects a preview invalidated by local edits", async () => {
+  const { files, contents } = forcePullFixture({ "notes/a.md": "old" }, {});
+  const previous = baseline((await files.inventory())[0].md5);
+  const replacement = { ...remote().files.id, md5Checksum: md5Hash(new TextEncoder().encode("new")) };
+  const registry = { lastUpdatedAt: "now", files: { newId: replacement } };
+  const stored: Record<string, unknown> = { connection: { workspace: await files.current() }, syncSnapshot: previous };
+  const api: PluginAPI = {
+    language: "en", registerView() {}, workspaceFiles: files,
+    storage: { get: async key => stored[key], set: async (key, value) => { stored[key] = value; }, getAll: async () => stored },
+    network: { request: async req => {
+      const url = new URL(req.url);
+      const payload = url.searchParams.get("alt") === "media"
+        ? url.pathname.endsWith("/meta") ? registry : "new"
+        : { files: url.searchParams.get("q")?.includes("_sync-meta.json")
+          ? [{ id: "meta", name: "_sync-meta.json" }] : [{ id: "newId", ...replacement }] };
+      const body = typeof payload === "string" ? payload : JSON.stringify(payload);
+      return { status: 200, headers: {}, body, bodyBase64: btoa(body) };
+    } },
+  };
+  const client = new WorkspaceDriveSync(api);
+  Object.defineProperty(client, "tokens", { value: async () => ({ accessToken: "token", rootFolderId: "root" }) });
+  const preview = await client.status();
+  contents.set("unexpected.md", "new local");
+  await assertRejects(() => client.pull(false, undefined, preview), Error, "preview");
+  assertEquals(contents.get("notes/a.md"), "old");
+  const result = await client.pull(false, undefined, await client.status());
+  assertEquals(result.deleted, 0);
+  assertEquals(contents.get("notes/a.md"), "new");
+  assertEquals((stored.syncSnapshot as LocalSyncMeta).pathToId, { "notes/a.md": "newId" });
 });

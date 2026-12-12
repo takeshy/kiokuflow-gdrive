@@ -24,6 +24,8 @@ kiokuflow Desktopのactive Workspace全体を、kiokuflowが利用するGoogle D
 ## 動作
 
 - 1つのDesktop Workspaceを1つのkiokuflow Driveルートへ固定して接続
+- Office 文書や ZIP などの同期には Workspace のバイナリ読み出し API（`readBase64`）が必要です。送信前にファイルサイズと MD5 を照合し、読み出せない場合や内容が変わった場合は送信を中止します。
+- 確認画面を開いた後に同期対象が変わった場合は、もう一度差分を確認してください。リネーム先に別のファイルがあるときは、先に重複しない名前に変更してください。
 - Workspaceのファイルツリーに表示される通常ファイルを同期
 - `.git/`、`.llm-hub/`、`node_modules/`、kiokuflow system files/foldersは除外
 - Pluginの設定画面から任意の除外パターンを追加設定可能（folder名末尾に`/`、`*`/`?`によるワイルドカードに対応。ローカル/Driveどちら側の対象ファイルも同期対象から外れる）

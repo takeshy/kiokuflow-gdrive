@@ -1,12 +1,12 @@
 {
   "name": "kiokuflow-gdrive",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "esbuild src/index.tsx --bundle --format=cjs --platform=browser --target=es2022 --jsx=transform --jsx-factory=React.createElement --external:react --external:react-dom --external:react-dom/client --outfile=main.js",
     "check": "tsc --noEmit",
-    "test": "deno test src/auth.test.ts src/sync.test.ts src/drive.test.ts src/diff.test.ts"
+    "test": "npm run check && deno test --sloppy-imports src/auth.test.ts src/sync.test.ts src/drive.test.ts src/diff.test.ts"
   },
   "devDependencies": {
     "@types/react": "^19.2.0",
@@ -15,6 +15,6 @@
     "typescript": "^6.0.0"
   },
   "dependencies": {
-    "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#a3c4236e4b6a148d0b5884ece0252cc4af3a9572"
+    "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#173caa7a3508be883579f5fabdf8b7c2cbc7f9a8"
   }
 }

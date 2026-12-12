@@ -1,8 +1,33 @@
+import { md5Hash } from "kiokuflow-sync-core/hash";
+import { shouldTreatAsBinaryFile } from "kiokuflow-sync-core/files";
 import type { WorkspaceFile, WorkspaceFilesAPI } from "./types";
 
 export const WORKSPACE_FOLDER = "KiokuFlow";
 export const LEGACY_WORKSPACE_FOLDER = "GemiHub";
 export const BACKUP_DIRECTORY = `${WORKSPACE_FOLDER}/conflict-backups`;
+
+/** Never upload a viewer placeholder or bytes changed since the sync scan. */
+export async function readVerifiedFile(files: WorkspaceFilesAPI, file: WorkspaceFile): Promise<string | ArrayBuffer> {
+  const binary = file.binary || shouldTreatAsBinaryFile(file.path);
+  let text: string | undefined;
+  let bytes: Uint8Array<ArrayBuffer>;
+  if (binary && files.readBase64) {
+    bytes = Uint8Array.from(atob(await files.readBase64(file.path)), char => char.charCodeAt(0));
+  } else {
+    const raw = await files.read(file.path);
+    if (file.binary) {
+      if (!/^data:[^,]*;base64,/i.test(raw)) throw new Error(`Cannot read ${file.path} as binary. Update kiokuflow Desktop.`);
+      bytes = Uint8Array.from(atob(raw.slice(raw.indexOf(",") + 1)), char => char.charCodeAt(0));
+    } else {
+      text = raw;
+      bytes = new TextEncoder().encode(raw);
+    }
+  }
+  if (!file.md5 || bytes.length !== file.size || md5Hash(bytes) !== file.md5) {
+    throw new Error(`Cannot verify ${file.path}. Check changes and retry.`);
+  }
+  return binary ? bytes.buffer : text!;
+}
 
 const pending = new WeakMap<WorkspaceFilesAPI, Promise<WorkspaceFile[]>>();
 
@@ -27,12 +52,7 @@ async function migrate(files: WorkspaceFilesAPI): Promise<WorkspaceFile[]> {
     const parent = destination.slice(0, destination.lastIndexOf("/"));
     await files.createDirectory(parent);
     if (destinations.has(destination)) {
-      const raw = await files.read(file.path);
-      let content: string | ArrayBuffer = raw;
-      if (file.binary) {
-        const binary = atob(raw.slice(raw.indexOf(",") + 1));
-        content = Uint8Array.from(binary, char => char.charCodeAt(0)).buffer;
-      }
+      const content = await readVerifiedFile(files, file);
       await files.update(destination, content);
       await files.delete(file.path);
     } else await files.rename(file.path, destination);

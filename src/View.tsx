@@ -111,6 +111,7 @@ export function DriveSyncView({ api }: { api: PluginAPI }) {
   const run = async (action: () => Promise<void>) => {
     setBusy(true); setMessage(""); setProgress(null);
     try { await action(); } catch (error) {
+      setPreview(null);
       if (error instanceof DuplicateRemoteError) {
         setDuplicates(error.groups); setDuplicateContents({}); setStatus(null); setPreview(null); setStatDetail(null);
       }
@@ -133,18 +134,18 @@ export function DriveSyncView({ api }: { api: PluginAPI }) {
   const toggleStatDetail = (key: StatKey) => { setPreview(null); setStatDetail((current) => (current === key ? null : key)); };
 
   const push = async () => {
-    const next = await client.status(); setDuplicates([]); setStatus(next);
-    const deletions = next.localDeletes.length;
+    if (!status) return;
+    const deletions = status.localDeletes.length;
     if (deletions && !window.confirm(`Push will move ${deletions} file(s) to kiokuflow trash. Continue?`)) return;
-    showToast(`Push complete: ${summary(await client.push(deletions > 0))}`);
+    showToast(`Push complete: ${summary(await client.push(deletions > 0, status))}`);
     setStatus(await client.status()); setPreview(null); setStatDetail(null);
     await refreshDriveDecorations(api);
   };
 
   const pull = async () => {
-    const next = await client.status(); setDuplicates([]); setStatus(next);
-    const deletions = next.remoteDeletes.length;
-    showToast(`Pull complete: ${summary(await client.pull(deletions > 0, setProgress))}`);
+    if (!status) return;
+    const deletions = status.remoteDeletes.length;
+    showToast(`Pull complete: ${summary(await client.pull(deletions > 0, setProgress, status))}`);
     setStatus(await client.status()); setPreview(null); setStatDetail(null);
     await refreshDriveDecorations(api);
   };

@@ -28,7 +28,7 @@ function driveMock(): { api: PluginAPI; writes: string[] } {
           writes.push(request.body ?? "");
           return ok(JSON.stringify({ id: "meta" }));
         }
-        if (url.pathname.endsWith("/files/meta") && url.searchParams.get("alt") === "media") return ok(JSON.stringify(existingMeta));
+        if (url.pathname.endsWith("/files/meta") && url.searchParams.get("alt") === "media") return ok(writes.at(-1) ?? JSON.stringify(existingMeta));
         if ((url.searchParams.get("q") ?? "").includes("_sync-meta.json")) {
           return ok(JSON.stringify({ files: [{ id: "meta", name: "_sync-meta.json", mimeType: "application/json", modifiedTime: "t0" }] }));
         }

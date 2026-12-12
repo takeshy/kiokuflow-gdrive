@@ -3,7 +3,7 @@ import { WORKSPACE_FOLDER, LEGACY_WORKSPACE_FOLDER } from "./workspace";
 import { createDriveClient, headersFromRecord, type DriveFile, type DriveHttpResponse } from "kiokuflow-sync-core/drive";
 import { buildConflictBackupName } from "kiokuflow-sync-core/conflict";
 import { isGoogleWorkspaceMimeType, isSyncExcludedPath } from "kiokuflow-sync-core/paths";
-import { reconcileSyncMetaWithListing, syncMetaFromDriveFiles } from "kiokuflow-sync-core/protocol";
+import { assertRegistrySnapshot, reconcileSyncMetaWithListing, syncMetaFromDriveFiles } from "kiokuflow-sync-core/protocol";
 import { createSyncMetaStore } from "kiokuflow-sync-core/sync-meta";
 import type { PluginAPI, SyncMeta } from "./types";
 
@@ -70,7 +70,8 @@ function findAllByName(api: PluginAPI, accessToken: string, rootFolderId: string
 
 export async function readRemote(api: PluginAPI, accessToken: string, id: string): Promise<{ text: string; buffer: ArrayBuffer }> {
   const response = await driveClient(api).readFileResponse(accessToken, id);
-  return { text: await response.text(), buffer: await response.arrayBuffer() };
+  const buffer = await response.arrayBuffer();
+  return { text: (await response.text()) || new TextDecoder().decode(buffer), buffer };
 }
 
 export function createRemote(api: PluginAPI, accessToken: string, rootFolderId: string, name: string, content: string | ArrayBuffer, mimeType: string): Promise<DriveFile> {
@@ -155,14 +156,16 @@ export async function writeSyncMeta(api: PluginAPI, accessToken: string, rootFol
     const nativeFiles: SyncMeta["files"] = {};
     const previousEntries: SyncMeta["files"] = {};
     for (const [id, item] of Object.entries(current?.files ?? {})) {
-      if (isGoogleWorkspaceFile(item)) nativeFiles[id] = item;
+      if (!syncableDriveFile(item)) nativeFiles[id] = item;
       else previousEntries[id] = item;
     }
     // kiokuflow keeps sharing state (shared/webViewLink/publicPath) only inside
     // _sync-meta.json, so entries rebuilt from the Drive listing must carry the
     // current fields over.
     const files = Object.fromEntries(Object.entries(expected.files).map(([id, file]) => [id, { ...previousEntries[id], ...file }]));
-    await store.write(accessToken, rootFolderId, { ...expected, files: { ...nativeFiles, ...files } }, { knownFileId: fileId });
+    const registry = { ...expected, files: { ...nativeFiles, ...files } };
+    const writtenId = await store.write(accessToken, rootFolderId, registry, { knownFileId: fileId });
+    assertRegistrySnapshot(registry, JSON.parse(await driveClient(api).readFile(accessToken, writtenId)));
 
     const after = metaFromFiles(await listRootFiles(api, accessToken, rootFolderId));
     if (syncMetaSignature(after) === syncMetaSignature(expected)) return expected;

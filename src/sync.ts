@@ -1,9 +1,9 @@
 import { createConnection, refreshSession, unlockConnection, type Session, type StoredConnection } from "./auth";
 import { conflictBackupName, createRemote, ensureFolder, isUserExcludedPath, listRootFiles, metaFromFiles, moveRemote, readRemote, readSyncMeta, renameRemote, syncablePath, updateRemote, writeSyncMeta } from "./drive";
 import { guessMimeType, shouldTreatAsBinaryFile } from "kiokuflow-sync-core/files";
-import { duplicateRemotePaths as coreDuplicateRemotePaths, syncMetaSnapshotChanged } from "kiokuflow-sync-core/protocol";
+import { duplicateRemotePaths as coreDuplicateRemotePaths, occupiedRenameTargets, rebindReplacements, syncMetaSnapshotChanged } from "kiokuflow-sync-core/protocol";
 import type { ConflictInfo, FileSyncMeta, LocalSyncMeta, PluginAPI, Workspace, WorkspaceFile, SyncMeta, SyncProgress, SyncStatus, SyncSummary, WorkspaceFilesAPI } from "./types";
-import { BACKUP_DIRECTORY, WORKSPACE_FOLDER, workspaceInventory } from "./workspace";
+import { BACKUP_DIRECTORY, WORKSPACE_FOLDER, workspaceInventory, readVerifiedFile } from "./workspace";
 
 const CONNECTION_KEY = "connection";
 const SNAPSHOT_KEY = "syncSnapshot";
@@ -15,14 +15,6 @@ export function isTextPath(path: string): boolean { return !shouldTreatAsBinaryF
 export function isBinaryPath(path: string): boolean { return shouldTreatAsBinaryFile(path); }
 
 function mimeType(path: string): string { return guessMimeType(path); }
-
-function decodeDataURL(value: string): ArrayBuffer {
-  const encoded = value.includes(",") ? value.slice(value.indexOf(",") + 1) : value;
-  const binary = atob(encoded);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return bytes.buffer;
-}
 
 function emptySnapshot(workspaceId: string): LocalSyncMeta { return { workspaceId, lastUpdatedAt: "", files: {}, pathToId: {} }; }
 function sorted(values: Iterable<string>): string[] { return [...new Set(values)].sort((a, b) => a.localeCompare(b)); }
@@ -82,9 +74,10 @@ function resolveLocalIds(inventory: WorkspaceFile[], baseline: LocalSyncMeta, ca
   // though the exact pairing (which id gets which path) is arbitrary. A
   // mismatched count is genuinely ambiguous (e.g. one of several duplicate-
   // content files really was deleted) and is left unresolved.
+  const occupied = new Set(inventory.map(file => pathKey(file.path, caseInsensitive)));
   const oldByChecksum = new Map<string, string[]>();
   for (const [id, previous] of Object.entries(baseline.files)) {
-    if (claimedIds.has(id) || inventory.some((file) => pathKey(file.path, caseInsensitive) === pathKey(previous.name, caseInsensitive))) continue;
+    if (claimedIds.has(id) || occupied.has(pathKey(previous.name, caseInsensitive))) continue;
     const ids = oldByChecksum.get(previous.md5Checksum) ?? [];
     ids.push(id); oldByChecksum.set(previous.md5Checksum, ids);
   }
@@ -154,6 +147,7 @@ export async function parallelForEach<T>(items: T[], worker: (item: T) => Promis
  * pull or a partial conflict resolution.
  */
 export function computeSnapshot(workspaceId: string, remote: SyncMeta, inventory: WorkspaceFile[], baseline: LocalSyncMeta, caseInsensitive = false): LocalSyncMeta {
+  baseline = rebindReplacements(baseline, remote.files, caseInsensitive);
   const localByPath = new Map(inventory.map((file) => [pathKey(file.path, caseInsensitive), file]));
   const localIds = resolveLocalIds(inventory, baseline, caseInsensitive);
   const localById = new Map([...localIds].map(([path, id]) => [id, localByPath.get(pathKey(path, caseInsensitive))!]));
@@ -211,8 +205,20 @@ export interface ConflictPreview {
   remote: { exists: boolean; name: string; size?: number; md5?: string; text?: string };
 }
 
+function checkLocalRenames(localIds: Map<string, string>, baseline: LocalSyncMeta, remote: SyncMeta, fold: boolean): void {
+  const moves: [string, string][] = [];
+  for (const [path, id] of localIds) {
+    const from = baseline.files[id]?.name;
+    if (from && pathKey(remote.files[id]?.name ?? "", fold) !== pathKey(path, fold)) moves.push([from, path]);
+  }
+  const blocked = occupiedRenameTargets(moves, Object.values(remote.files).map(file => file.name), fold);
+  if (blocked.size) throw new Error(`Rename conflict: another Drive file occupies ${[...blocked].join(", ")}. Move the local file to a free path and check again.`);
+}
+
 export function planPush(inventory: WorkspaceFile[], baseline: LocalSyncMeta, remote: SyncMeta, caseInsensitive = false): PushAction[] {
+  baseline = rebindReplacements(baseline, remote.files, caseInsensitive);
   const localIds = resolveLocalIds(inventory, baseline, caseInsensitive);
+  checkLocalRenames(localIds, baseline, remote, caseInsensitive);
   return inventory.map((local) => {
     let id = localIds.get(local.path);
     if (!id) {
@@ -230,9 +236,11 @@ export function planPush(inventory: WorkspaceFile[], baseline: LocalSyncMeta, re
 }
 
 export function computeStatus(inventory: WorkspaceFile[], baseline: LocalSyncMeta, remote: SyncMeta, caseInsensitive = false): SyncStatus {
+  baseline = rebindReplacements(baseline, remote.files, caseInsensitive);
   const localByPath = new Map(inventory.map((file) => [pathKey(file.path, caseInsensitive), file]));
   const remoteByName = new Map(Object.entries(remote.files).map(([id, file]) => [pathKey(file.name, caseInsensitive), { id, file }]));
   const localIds = resolveLocalIds(inventory, baseline, caseInsensitive);
+  checkLocalRenames(localIds, baseline, remote, caseInsensitive);
   const localChanges: string[] = [], remoteChanges: string[] = [], localOnly: string[] = [], remoteOnly: string[] = [], localDeletes: string[] = [], remoteDeletes: string[] = [];
   const conflicts: ConflictInfo[] = [];
 
@@ -330,7 +338,7 @@ export class WorkspaceDriveSync {
   private async state(): Promise<{ session: Session; inventory: WorkspaceFile[]; baseline: LocalSyncMeta; remote: SyncMeta; status: SyncStatus }> {
     const connection = await this.assertWorkspace();
     const session = await this.tokens();
-    const [inventory, baseline, rawRemote, patterns] = await Promise.all([this.inventory(), this.snapshot(connection.workspace.id), readSyncMeta(this.api, session.accessToken, session.rootFolderId), this.excludePatterns()]);
+    const [inventory, saved, rawRemote, patterns] = await Promise.all([this.inventory(), this.snapshot(connection.workspace.id), readSyncMeta(this.api, session.accessToken, session.rootFolderId), this.excludePatterns()]);
     // Excluded files are dropped from the working remote view so they are
     // never proposed for pull/push, but the raw Drive listing (used when
     // rewriting `_sync-meta.json`) still preserves their entries untouched.
@@ -338,9 +346,36 @@ export class WorkspaceDriveSync {
     const caseInsensitive = isWindowsWorkspace(connection.workspace);
     const duplicates = duplicateRemoteGroups(remote, caseInsensitive);
     if (duplicates.length) throw new DuplicateRemoteError(duplicates);
-    return { session, inventory, baseline, remote, status: computeStatus(inventory, baseline, remote, caseInsensitive) };
+    const included = (path: string) => syncablePath(path) && !isUserExcludedPath(path, patterns);
+    const tracked = Object.fromEntries(Object.entries(saved.files).filter(([id, file]) =>
+      included(file.name) && (!rawRemote.files[id] || included(rawRemote.files[id].name))));
+    const baseline = rebindReplacements({
+      ...saved, files: tracked,
+      pathToId: Object.fromEntries(Object.entries(saved.pathToId).filter(([path, id]) => tracked[id] && included(path))),
+    }, remote.files, caseInsensitive);
+    const status = computeStatus(inventory, baseline, remote, caseInsensitive);
+    return { session, inventory, baseline, remote, status };
   }
-  async status(): Promise<SyncStatus> { return (await this.state()).status; }
+  private readonly previews = new WeakMap<SyncStatus, string>();
+  private planKey(state: { inventory: WorkspaceFile[]; remote: SyncMeta; status: SyncStatus }): string {
+    return JSON.stringify([
+      state.status,
+      state.inventory.map(file => [file.path, file.md5]).sort(),
+      Object.entries(state.remote.files).map(([id, file]) => [id, file.name, file.md5Checksum || file.modifiedTime]).sort(),
+    ]);
+  }
+  async status(): Promise<SyncStatus> {
+    const state = await this.state();
+    this.previews.set(state.status, this.planKey(state));
+    return state.status;
+  }
+  private async checkedState(preview?: SyncStatus) {
+    const state = await this.state();
+    if (preview && this.previews.get(preview) !== this.planKey(state)) {
+      throw new Error("Sync changes no longer match the preview. Check again before continuing.");
+    }
+    return state;
+  }
   async duplicatePreview(group: DuplicateGroup): Promise<Record<string, string>> {
     const connection = await this.assertWorkspace();
     const session = await this.tokens();
@@ -475,12 +510,24 @@ export class WorkspaceDriveSync {
     await this.api.storage!.set(SNAPSHOT_KEY, computeSnapshot(workspace.id, remote, inventory, baseline, isWindowsWorkspace(workspace)));
   }
 
-  async push(allowDeletes = false): Promise<SyncSummary> {
+  async push(allowDeletes = false, preview?: SyncStatus): Promise<SyncSummary> {
     const connection = await this.assertWorkspace();
     const files = await this.workspaceFiles(connection.workspace);
-    const { session, inventory, baseline, remote, status } = await this.state();
+    const { session, inventory, baseline, remote, status } = await this.checkedState(preview);
     if (status.conflicts.length) throw new Error(`Resolve conflicts first: ${status.conflicts.map((conflict) => conflict.path).join(", ")}`);
     if (status.remoteChanges.length || status.remoteOnly.length || status.remoteDeletes.length) throw new Error("Google Drive has pending changes. Pull before pushing.");
+    if (status.localDeletes.length && !files.readBase64) {
+      // Older hosts omit unreadable files from the inventory. Confirm that
+      // every proposed deletion is actually absent before allowing a move.
+      for (const path of status.localDeletes) {
+        try { await files.read(path); }
+        catch (error) {
+          if (error instanceof Error && error.message === `Workspace file not found: ${path}`) continue;
+          throw error;
+        }
+        throw new Error(`Incomplete Workspace inventory: ${path}. Update kiokuflow Desktop.`);
+      }
+    }
     if (status.localDeletes.length && !allowDeletes) throw new Error(`Push will move ${status.localDeletes.length} remote file(s) to kiokuflow trash. Confirm deletion first.`);
 
     // Re-list Drive once immediately before applying the batch. This catches
@@ -509,8 +556,7 @@ export class WorkspaceDriveSync {
         if (!id || !renamedIds.has(id)) summary.skipped++;
         return;
       }
-      const raw = await files.read(local.path);
-      const content = local.binary ? decodeDataURL(raw) : raw;
+      const content = await readVerifiedFile(files, local);
       if (action.upload === "update" && id) { await updateRemote(this.api, activeSession.accessToken, id, content, mimeType(local.path)); summary.updated++; }
       else { await createRemote(this.api, activeSession.accessToken, activeSession.rootFolderId, local.path, content, mimeType(local.path)); summary.created++; }
     }, 5);
@@ -585,16 +631,17 @@ export class WorkspaceDriveSync {
     return summary;
   }
 
-  async pull(allowDeletes = false, onProgress?: (progress: SyncProgress) => void): Promise<SyncSummary> {
+  async pull(allowDeletes = false, onProgress?: (progress: SyncProgress) => void, preview?: SyncStatus): Promise<SyncSummary> {
     const connection = await this.assertWorkspace();
     const workspaceFiles = await this.workspaceFiles(connection.workspace);
-    const { session, inventory, baseline, remote, status } = await this.state();
+    const { session, inventory, baseline, remote, status } = await this.checkedState(preview);
     if (status.conflicts.length) throw new Error(`Resolve conflicts first: ${status.conflicts.map((conflict) => conflict.path).join(", ")}`);
     if (status.remoteDeletes.length && !allowDeletes) throw new Error(`Pull will delete ${status.remoteDeletes.length} local file(s). Confirm deletion first.`);
     const summary: SyncSummary = { created: 0, updated: 0, renamed: 0, deleted: 0, skipped: 0 };
     const caseInsensitive = isWindowsWorkspace(connection.workspace);
     const localByPath = new Map(inventory.map((file) => [pathKey(file.path, caseInsensitive), file]));
     const files = Object.entries(remote.files);
+    const remotePaths = new Set(files.map(([, file]) => pathKey(file.name, caseInsensitive)));
     let completed = 0;
     onProgress?.({ phase: "pull", completed, total: files.length });
     await parallelForEach(files, async ([id, file]) => {
@@ -619,7 +666,11 @@ export class WorkspaceDriveSync {
           const activeSession = await this.tokens();
           const content = await readRemote(this.api, activeSession.accessToken, id);
           const value = isBinaryPath(file.name) ? content.buffer : content.text;
-          if (local) { await workspaceFiles.update(file.name, value); summary.updated++; }
+          if (local) {
+            await readVerifiedFile(workspaceFiles, { ...local, path: file.name });
+            await workspaceFiles.update(file.name, value);
+            summary.updated++;
+          }
           else { await workspaceFiles.create(file.name, value); summary.created++; }
         }
         completed++;
@@ -633,7 +684,11 @@ export class WorkspaceDriveSync {
       let deleted = 0;
       onProgress?.({ phase: "delete", completed: deleted, total: status.remoteDeletes.length });
       for (const path of status.remoteDeletes) {
-        await workspaceFiles.delete(path); summary.deleted++; deleted++;
+        if (remotePaths.has(pathKey(path, caseInsensitive))) continue;
+        const local = localByPath.get(pathKey(path, caseInsensitive));
+        if (!local) continue;
+        await readVerifiedFile(workspaceFiles, local);
+        await workspaceFiles.delete(local.path); summary.deleted++; deleted++;
         onProgress?.({ phase: "delete", completed: deleted, total: status.remoteDeletes.length, path });
       }
     }
@@ -656,12 +711,12 @@ export class WorkspaceDriveSync {
     const localByPath = new Map(inventory.map((file) => [file.path, file]));
     let touchedRemote = false;
     let resolved = 0;
-    const resolvedConflicts: ConflictInfo[] = [];
     const backupDirectory = BACKUP_DIRECTORY;
 
     const readLocal = async (path: string): Promise<string | ArrayBuffer> => {
-      const raw = await files.read(path);
-      return localByPath.get(path)?.binary ? decodeDataURL(raw) : raw;
+      const local = localByPath.get(path);
+      if (!local) throw new Error(`Local file missing: ${path}`);
+      return readVerifiedFile(files, local);
     };
     const writeLocal = async (path: string, value: string | ArrayBuffer): Promise<void> => {
       if (localByPath.has(path)) await files.update(path, value);
@@ -682,7 +737,7 @@ export class WorkspaceDriveSync {
 
     await parallelForEach(resolutions, async ({ conflict: requested, choice, backup = true }) => {
       const conflict = current.get(requested.path);
-      if (!conflict || conflict.kind !== requested.kind) return;
+      if (!conflict || conflict.kind !== requested.kind || conflict.id !== requested.id || conflict.remoteName !== requested.remoteName) throw new Error("Conflict changed. Check again.");
       const remoteFile = remote.files[conflict.id];
 
       if (conflict.kind === "localEditRemoteDelete") {
@@ -720,7 +775,6 @@ export class WorkspaceDriveSync {
           await writeLocal(remoteFile.name, isBinaryPath(remoteFile.name) ? content.buffer : content.text);
         }
       }
-      resolvedConflicts.push(conflict);
       resolved++;
     }, 5);
 
@@ -729,8 +783,10 @@ export class WorkspaceDriveSync {
       const nextRemote = metaFromFiles(await listRootFiles(this.api, session.accessToken, session.rootFolderId));
       finalRemote = await writeSyncMeta(this.api, session.accessToken, session.rootFolderId, nextRemote);
     }
+    // Only adopt entries whose bytes actually match. A concurrent local or
+    // remote edit after the resolution must stay visible on the next check.
     const nextSnapshot = computeSnapshot(connection.workspace.id, finalRemote, await this.inventory(), baseline, isWindowsWorkspace(connection.workspace));
-    await this.api.storage!.set(SNAPSHOT_KEY, adoptResolvedConflicts(nextSnapshot, finalRemote, resolvedConflicts, isWindowsWorkspace(connection.workspace)));
+    await this.api.storage!.set(SNAPSHOT_KEY, nextSnapshot);
     return resolved;
   }
 }

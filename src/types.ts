@@ -7,6 +7,7 @@ export interface WorkspaceFilesAPI {
   current(): Promise<Workspace | null>;
   inventory(): Promise<WorkspaceFile[]>;
   read(path: string): Promise<string>;
+  readBase64?(path: string): Promise<string>;
   create(path: string, content: string | ArrayBuffer): Promise<void>;
   update(path: string, content: string | ArrayBuffer): Promise<void>;
   createDirectory(path: string): Promise<void>;
