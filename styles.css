@@ -30,7 +30,7 @@
 .gdrive-preview li.is-modified .gdrive-preview-type { color: var(--accent); }
 .gdrive-preview li.is-deleted .gdrive-preview-type, .gdrive-preview li.is-conflict .gdrive-preview-type { color: var(--danger); }
 .gdrive-preview .danger { color: var(--danger); }
-.gdrive-preview-actions { justify-content: flex-end; }
+.gdrive-preview-actions { justify-content: flex-end; flex-wrap: wrap; }
 .gdrive-change-buttons { display: flex; gap: 5px; }
 .gdrive-change-buttons button { padding: 4px 7px; font-size: .72rem; }
 .gdrive-message { border-left: 3px solid var(--accent); padding-left: 8px; }
@@ -43,7 +43,9 @@
 .gdrive-conflict-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 .gdrive-conflict-buttons button { min-width: 0; white-space: nowrap; }
 .gdrive-conflicts code { font-size: .75rem; }
-.gdrive-conflict-detail { grid-column: 1 / -1; min-width: 0; }
+.gdrive-conflict-detail { grid-column: 1 / -1; min-width: 0; display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.gdrive-conflict-detail > button { justify-self: start; }
+.gdrive-conflict-detail textarea { box-sizing: border-box; }
 .gdrive-conflict-comparison { display: grid; gap: 6px; padding: 7px 0 2px; }
 .gdrive-diff-toolbar { display: flex; align-items: end; justify-content: space-between; gap: 12px; }
 .gdrive-diff-heading { display: grid; grid-template-columns: 1fr 1fr; flex: 1; gap: 8px; color: var(--muted); font-size: .72rem; }
@@ -80,7 +82,7 @@
 .gdrive-diff-dialog-body .danger { color: var(--danger); }
 @media (max-width: 700px) { .gdrive-diff-toolbar { align-items: stretch; flex-direction: column; } .gdrive-diff-mode { grid-template-columns: repeat(2, 1fr); width: 100%; } }
 @media (max-width: 620px) {
-  .gdrive-preview li { grid-template-columns: 58px minmax(0, 1fr); }
+  .gdrive-preview:not(.gdrive-conflicts) li { grid-template-columns: 58px minmax(0, 1fr); }
   .gdrive-change-buttons { grid-column: 2; justify-content: flex-end; }
   .gdrive-conflict-buttons { grid-template-columns: 1fr; }
   .gdrive-conflict-detail { grid-column: 1; }

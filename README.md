@@ -6,6 +6,12 @@ kiokuflow Desktopのactive Workspace全体を、kiokuflowが利用するGoogle D
 
 ![Pull対象ファイルのプレビュー](pull.png)
 
+## MarkdownとTimelineのAIマージ
+
+Desktopのプラグイン権限で `llm` を許可し、本体で利用するモデルを設定します。初期設定は `確認あり` です。競合画面で `マージ案を作成` を押すと、前回同期時のチェックサムに一致するDriveの版を探します。別の行や別の投稿への変更は端末内で統合し、競合した本文だけをDesktopで選択中のモデルに送信します。両方の原文との差分を確認し、必要なら編集して `マージ案を適用` を押してください。マージ前のローカル版はDesktopのファイル履歴、リモート版はDriveの版履歴を利用します。マージ専用のバックアップファイルは作成しません。
+
+設定で `自動（変更を確認したとき）` を選ぶと、`変更を確認` で処理を開始します。AIの出力は双方の追記を機械的に組み合わせた結果と完全に一致した場合だけ自動適用します。暗号化ファイルや同期時の版が見つからない場合は手動で解消してください。AI利用料が発生する場合があります。無効にするには `オフ` を選んで保存してください。
+
 ## 旧 gemihub-gdrive からの移行
 
 旧 GemiHub のサービス名変更に伴い、このプラグインも `kiokuflow-gdrive` に改名しました。接続先サービスは [kiokuflow](https://kiokuflow.net)、GitHub リポジトリは `takeshy/kiokuflow-gdrive` です。
@@ -15,7 +21,7 @@ kiokuflow Desktopのactive Workspace全体を、kiokuflowが利用するGoogle D
 1. 旧プラグインを無効にし、Desktop を終了する。新旧プラグインは同時に有効にしない。
 2. 対象 Workspace の `.llm-hub/plugin-data/gemihub-gdrive.json` をバックアップする。
 3. 同じ Drive ルート・認証先へ引き続き接続する場合は、そのファイルを `.llm-hub/plugin-data/kiokuflow-gdrive.json` へコピーする。接続情報、同期状態、除外設定を引き継げます。既存の移行先ファイルがある場合は上書きしないでください。
-4. Desktop で `takeshy/kiokuflow-gdrive` の新しいリリースをインストールして有効にし、`Check` で接続先と同期内容を確認する。
+4. Desktop で `takeshy/kiokuflow-gdrive` の新しいリリースをインストールして有効にし、`変更を確認` で接続先と同期内容を確認する。
 
 サービス URL・OAuth・Drive の移行で認証先、ルート、ファイル ID が変わった場合は、旧接続・同期状態をコピーせず、移行完了後の kiokuflow で新しい同期トークンを生成して接続し直してください。除外設定は別途設定し、初回の Pull/Push 前に差分を確認してください。
 
@@ -32,11 +38,11 @@ kiokuflow Desktopのactive Workspace全体を、kiokuflowが利用するGoogle D
 - Google Docs、Sheets、Slidesなど`application/vnd.google-apps.*`のネイティブファイルは除外（PDF、DOCX、XLSXなど実体を持つexport済みファイルは同期）
 - text/binary、pathを含むflat Drive filename、renameに対応
 - Pullはlocalに未Pushの変更があっても実行可能（該当ファイルはスキップして保持）
-- 両側で変更されたファイルは、ファイルごとに `Keep local` / `Keep remote` で解決します。既定では同期対象外の `KiokuFlow/conflict-backups/` に退避します。
-  - `Keep local` では Drive 版を退避してから上書きします。同じパスのテキストは `history/files/` に差分をバックグラウンドで保存し、逆適用で元の内容を復元でき、保存が成功した場合に限り未変更の退避ファイルを削除します。バイナリや保存失敗時は退避ファイルが残ります。
-  - `Keep remote` ではローカル版を端末内に残し、Drive に送信しません。
-  - `Do not save conflict backups` を選択すると、退避と競合解決時の差分保存を省略します。
-- Driveに同じパスのファイルが複数ある場合は、`Check` → `View all copies`で内容・更新日時・IDを確認し、`Keep this copy`で残すコピーを選択（他のコピーはkiokuflowの`trash`へ退避。ローカルは変更せず、通常のPull/競合解決で反映）
+- 両側で変更されたファイルは、ファイルごとに `ローカルを保持` / `リモートを保持` で解決します。既定では同期対象外の `KiokuFlow/conflict-backups/` に退避します。
+  - `ローカルを保持` では Drive 版を退避してから上書きします。同じパスのテキストは `history/files/` に差分をバックグラウンドで保存し、逆適用で元の内容を復元でき、保存が成功した場合に限り未変更の退避ファイルを削除します。バイナリや保存失敗時は退避ファイルが残ります。
+  - `リモートを保持` ではローカル版を端末内に残し、Drive に送信しません。
+  - `「ローカルを保持」「リモートを保持」でバックアップを作成しない` を選択すると、退避と競合解決時の差分保存を省略します。
+- Driveに同じパスのファイルが複数ある場合は、`変更を確認` → `すべてのコピーを表示`で内容・更新日時・IDを確認し、`このコピーを保持`で残すコピーを選択（他のコピーはkiokuflowの`trash`へ退避。ローカルは変更せず、通常のPull/競合解決で反映）
 - Pushによるremote削除はkiokuflowの`trash/`へ移動
 - Pullによるlocal削除は実行前に確認
 - Pull/Pushは実行前にnew、modified、deleted、conflictの対象ファイル一覧を表示

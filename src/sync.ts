@@ -1,3 +1,6 @@
+import { messages, ConflictError } from "./i18n";
+import { request } from "./transport";
+import { suggestMerge, mergeInstruction, validatePreview, type MergePreview } from "./markdownMerge";
 import { md5Hash, md5HashString } from "kiokuflow-sync-core/hash";
 import { saveConflictHistory, type ConflictEdit } from "./conflictHistory";
 import { createConnection, refreshSession, unlockConnection, type Session, type StoredConnection } from "./auth";
@@ -427,12 +430,37 @@ export class WorkspaceDriveSync {
   }
 
   /** Read both sides of a current conflict without changing either side. */
-  async conflictPreview(requested: ConflictInfo): Promise<ConflictPreview> {
+  async proposeMerge(conflict: ConflictInfo, modelId?: string): Promise<MergePreview> {
+    const t = messages(this.api.language);
+    const { path, id, remoteChecksum } = conflict;
+    if (conflict.kind !== "edit" || !remoteChecksum || !/\.(?:md|markdown)$/i.test(path)) throw new ConflictError(t.failed);
+    if (await this.api.storage?.get("mergeMode") === "off") throw new ConflictError(t.disabled);
+    const state = await this.state();
+    const { session, baseline } = state;
+    const preview = await this.conflictPreview(conflict, state);
+    const base = baseline.files[id];
+    if (!base || base.name !== path || preview.remote.name !== path || preview.binary ||
+        !preview.local.text || !preview.remote.text) throw new ConflictError(t.revision);
+    return suggestMerge(preview.local.text, preview.remote.text, base.md5Checksum, remoteChecksum, id,
+      md5HashString, async url => {
+        const response = await request(this.api, url, { headers: { Authorization: "Bearer " + session.accessToken } });
+        if (response.status !== 200) throw new ConflictError(t.revision);
+        return response.text || new TextDecoder().decode(response.arrayBuffer);
+      }, async prompt => {
+        const llm = this.api.llm;
+        if (!llm || (modelId && !(await llm.listModels()).some(model => model.id === modelId))) {
+          throw new ConflictError(t.permission);
+        }
+        return llm.chat([{ role: "user", content: prompt }], { systemPrompt: mergeInstruction, modelId });
+      });
+  }
+
+  async conflictPreview(requested: ConflictInfo, state?: Awaited<ReturnType<WorkspaceDriveSync["state"]>>): Promise<ConflictPreview> {
     const connection = await this.assertWorkspace();
     const files = await this.workspaceFiles(connection.workspace);
-    const { session, inventory, remote, status } = await this.state();
-    const conflict = status.conflicts.find((item) => item.path === requested.path && item.kind === requested.kind);
-    if (!conflict) throw new Error("This conflict is no longer current. Run Check again.");
+    const { session, inventory, remote, status } = state ?? await this.state();
+    const conflict = status.conflicts.find(item => item.id === requested.id && item.path === requested.path && item.kind === requested.kind);
+    if (!conflict) throw new ConflictError(messages(this.api.language).changed);
 
     const local = inventory.find((file) => file.path === conflict.path);
     const remoteFile = remote.files[conflict.id];
@@ -706,7 +734,7 @@ export class WorkspaceDriveSync {
    * kiokuflow Obsidian plugin does: the losing side is backed up to the local,
    * sync-excluded `KiokuFlow/conflict-backups/` folder first.
    */
-  async resolveConflicts(resolutions: Array<{ conflict: ConflictInfo; choice: "local" | "remote"; backup?: boolean }>): Promise<number> {
+  async resolveConflicts(resolutions: Array<{ conflict: ConflictInfo; choice: "local" | "remote"; backup?: boolean; merge?: MergePreview }>): Promise<number> {
     const connection = await this.assertWorkspace();
     const files = await this.workspaceFiles(connection.workspace);
     const { session, inventory, baseline, remote, status } = await this.state();
@@ -743,15 +771,29 @@ export class WorkspaceDriveSync {
       return backupPath;
     };
 
-    await parallelForEach(resolutions, async ({ conflict: requested, choice, backup = true }) => {
+    const t = messages(this.api.language);
+    await parallelForEach(resolutions, async ({ conflict: requested, choice, backup = true, merge }) => {
       const conflict = current.get(requested.path);
-      if (!conflict || conflict.kind !== requested.kind || conflict.id !== requested.id || conflict.remoteName !== requested.remoteName) throw new Error("Conflict changed. Check again.");
+      if (!conflict || conflict.kind !== requested.kind || conflict.id !== requested.id || conflict.remoteName !== requested.remoteName) throw new ConflictError(t.changed);
       const remoteFile = remote.files[conflict.id];
       if (choice === "local" && requested.remoteChecksum && requested.remoteChecksum !== remoteFile?.md5Checksum) {
-        throw new Error("Drive file changed. Check again.");
+        throw new ConflictError(t.changed);
       }
 
-      if (conflict.kind === "localEditRemoteDelete") {
+      if (merge) {
+        if (choice !== "local" || conflict.kind !== "edit" || remoteFile?.name !== conflict.path ||
+            !requested.remoteChecksum || !/\.(?:md|markdown)$/i.test(conflict.path)) throw new ConflictError(t.changed);
+        const local = await readLocal(conflict.path);
+        const previous = await readRemote(this.api, session.accessToken, conflict.id);
+        const stale = () => new ConflictError(t.stale);
+        validatePreview(merge, local, previous.text, stale);
+        if (md5HashString(previous.text) !== requested.remoteChecksum) throw new ConflictError(t.changed);
+        // Desktop records the previous text in workspace file history on update.
+        await updateRemote(this.api, session.accessToken, conflict.id, merge.content, mimeType(conflict.path));
+        touchedRemote = true;
+        validatePreview(merge, await files.read(conflict.path), previous.text, stale);
+        await files.update(conflict.path, merge.content);
+      } else if (conflict.kind === "localEditRemoteDelete") {
         if (choice === "local") {
           await createRemote(this.api, session.accessToken, session.rootFolderId, conflict.path, await readLocal(conflict.path), mimeType(conflict.path));
           touchedRemote = true;
@@ -779,7 +821,7 @@ export class WorkspaceDriveSync {
             const oldContent = isBinaryPath(remoteFile.name) ? losingRemote.buffer : losingRemote.text;
             const checksum = typeof oldContent === "string" ? md5HashString(oldContent) : md5Hash(new Uint8Array(oldContent));
             if (remoteFile.md5Checksum && checksum !== remoteFile.md5Checksum) {
-              throw new Error("Drive file changed during download. Check again.");
+              throw new ConflictError(t.changed);
             }
             const backupPath = await saveLocalBackup(remoteFile.name, oldContent);
             if (typeof oldContent === "string" && typeof local === "string" && remoteFile.name === conflict.path) {

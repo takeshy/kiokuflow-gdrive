@@ -4,6 +4,8 @@ import { assertCurrentDuplicate, duplicateRemoteGroups, DuplicateRemoteError, Wo
 import { isGoogleWorkspaceFile, reconcileSyncMeta, syncableDriveFile, syncablePath } from "./drive.ts";
 import type { HTTPResponse, PluginAPI, LocalSyncMeta, WorkspaceFile, SyncMeta } from "./types.ts";
 
+import { messages } from "./i18n.ts";
+import { suggestMerge } from "./markdownMerge.ts";
 import { md5Hash } from "kiokuflow-sync-core/hash";
 import { readVerifiedFile, workspaceInventory } from "./workspace.ts";
 
@@ -631,11 +633,12 @@ Deno.test("pull applies a changed Drive ID and rejects a preview invalidated by 
   assertEquals((stored.syncSnapshot as LocalSyncMeta).pathToId, { "notes/a.md": "newId" });
 });
 
-async function conflictFixture(path = "notes/a.md", failHistory = false) {
+async function conflictFixture(path = "notes/a.md", failHistory = false, tracked = false) {
   const { files, contents, writes, deleted } = forcePullFixture({ [path]: "local" }, {});
   const hash = (text: string) => md5Hash(new TextEncoder().encode(text));
   const file = { ...remote(hash("remote")).files.id, name: path };
   const stored: Record<string, unknown> = { connection: { workspace: await files.current() } };
+  if (tracked) stored.syncSnapshot = baseline(hash("base"));
   let registry = JSON.stringify({ lastUpdatedAt: "now", files: { id: file } });
   const gate = Promise.withResolvers<void>();
   const log = { version: 1, path, entries: [{ id: "previous", diff: "earlier" }] };
@@ -678,7 +681,7 @@ async function conflictFixture(path = "notes/a.md", failHistory = false) {
     gate.resolve();
     await (client as unknown as { historyQueue: Promise<void> }).historyQueue;
   };
-  return { files, contents, writes, deleted, log, requests, resolve, finish, file };
+  return { files, contents, writes, deleted, log, requests, resolve, finish, file, client, conflict };
 }
 
 Deno.test("Keep local returns before a Drive history append finishes, then removes the temporary backup", async () => {
@@ -735,4 +738,43 @@ Deno.test("Keep local rejects Drive changes since the conflict preview before up
   // Reconciliation can refresh the registry, but must leave the file untouched.
   assertEquals(f.requests.filter(q => q.startsWith("PATCH") && q !== "PATCH meta"), []);
   assertEquals(f.writes, []);
+});
+
+Deno.test("merged resolutions use workspace history, reject stale previews and update both sides", async () => {
+  const f = await conflictFixture("notes/a.md", false, true);
+  const merge = { local: "local", remote: "remote", content: "merged", automatic: false };
+  const resolution = { conflict: f.conflict, choice: "local" as const, merge };
+  await assertRejects(() => f.client.resolveConflicts([{ ...resolution, merge: { ...merge, local: "old" } }]), Error, "stale");
+  assertEquals(f.writes.length, 0);
+  assertEquals(await f.client.resolveConflicts([resolution]), 1);
+  assertEquals(f.contents.get("notes/a.md"), "merged");
+  assertEquals(f.file.md5Checksum, md5Hash(new TextEncoder().encode("merged")));
+  assertEquals(f.writes, ["notes/a.md"]);
+});
+
+Deno.test("only overlapping lines reach AI and stale revision content is rejected", async () => {
+  const base = "private\nmeeting", remoteText = "private\nmeeting today";
+  let revision = base;
+  let calls = 0;
+  const suggest = () => suggestMerge("private\nearly meeting", remoteText, base, remoteText, "file", s => s,
+    async url => url.endsWith("alt=media") ? revision : JSON.stringify({ revisions: [{ id: "old", md5Checksum: base }] }),
+    async prompt => {
+      calls++;
+      assertEquals(JSON.parse(prompt), { base: "meeting", local: "early meeting", remote: "meeting today" });
+      return JSON.stringify({ merged: "early meeting today" });
+    });
+  const result = await suggest();
+  assertEquals(result.content, "private\nearly meeting today");
+  assertEquals(result.automatic, true);
+  revision = "other";
+  await assertRejects(suggest, Error, "Manual");
+  assertEquals(calls, 1);
+});
+
+Deno.test("merge UI uses the host locale, including regional variants and English fallback", () => {
+  assertEquals(messages("ja-JP").suggest, "マージ案を作成");
+  assertEquals(messages("ja").apply, "マージ案を適用");
+  assertEquals(messages("ja").resolved(2), "競合を2件解消しました。");
+  assertEquals(messages("en-US").resolved(1), "Resolved 1 conflict.");
+  assertEquals(messages("fr").suggest, "Suggest merge");
 });

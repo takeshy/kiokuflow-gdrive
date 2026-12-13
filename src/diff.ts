@@ -47,7 +47,7 @@ function roughDiff(before: string[], after: string[]): Array<Omit<DiffLine, "old
 }
 
 /** Line-oriented LCS diff with a bounded fallback for very large files. */
-export function lineDiff(beforeText: string, afterText: string, context = 3): DiffLine[] {
+export function lineDiff(beforeText: string, afterText: string, context = 3, unchanged = (n: number) => `${n} unchanged line(s)`): DiffLine[] {
   const before = splitLines(beforeText), after = splitLines(afterText);
   let raw: Array<Omit<DiffLine, "oldLine" | "newLine">>;
   if (before.length * after.length > 500_000) raw = roughDiff(before, after);
@@ -79,7 +79,7 @@ export function lineDiff(beforeText: string, afterText: string, context = 3): Di
     if (keep[index]) { result.push(numbered[index++]); continue; }
     const start = index;
     while (index < numbered.length && !keep[index]) index++;
-    result.push({ kind: "gap", text: `${index - start} unchanged line(s)` });
+    result.push({ kind: "gap", text: unchanged(index - start) });
   }
   return result;
 }

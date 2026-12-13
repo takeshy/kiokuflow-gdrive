@@ -1,3 +1,4 @@
+import { messages } from "./i18n";
 import type { PluginAPI } from "./types";
 import { DriveSyncSettings } from "./Settings";
 import { DriveSyncView } from "./View";
@@ -8,7 +9,7 @@ export default class KiokuflowGoogleDrivePlugin {
   private disposeDecorations: (() => void) | null = null;
   private disposeDiffActions: (() => void) | null = null;
   onload(api: PluginAPI) {
-    api.registerView({ id: "sync", name: "Drive Sync", icon: "cloud", location: "sidebar", component: DriveSyncView });
+    api.registerView({ id: "sync", name: messages(api.language).sync, icon: "cloud", location: "sidebar", component: DriveSyncView });
     api.registerSettingsTab?.({ component: DriveSyncSettings });
     this.disposeDecorations = installDriveDecorations(api);
     this.disposeDiffActions = installDriveDiffActions(api);

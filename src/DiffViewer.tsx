@@ -1,3 +1,4 @@
+import { messages } from "./i18n";
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { sharedClient } from "./client";
@@ -28,7 +29,8 @@ function formatSize(value?: number): string {
   return `${size.toFixed(size >= 10 ? 1 : 2)} ${unit}`;
 }
 
-export function DriveComparison({ value, direction = "local-to-drive" }: { value: ConflictPreview; direction?: DriveDiffDirection }) {
+export function DriveComparison({ value, language, direction = "local-to-drive" }: { value: ConflictPreview; language: string; direction?: DriveDiffDirection }) {
+  const t = messages(language);
   const [viewMode, setViewMode] = useState<DiffViewMode>(savedDiffViewMode);
   const selectViewMode = (mode: DiffViewMode) => {
     setViewMode(mode);
@@ -36,31 +38,31 @@ export function DriveComparison({ value, direction = "local-to-drive" }: { value
   };
   const before = direction === "drive-to-local" ? value.remote : value.local;
   const after = direction === "drive-to-local" ? value.local : value.remote;
-  const beforeLabel = direction === "drive-to-local" ? "Drive" : "Local";
-  const afterLabel = direction === "drive-to-local" ? "Local" : "Drive";
+  const beforeLabel = direction === "drive-to-local" ? t.remote : t.local;
+  const afterLabel = direction === "drive-to-local" ? t.local : t.remote;
   if (value.binary) return <div className="gdrive-conflict-comparison">
-    <p>Binary files cannot be displayed as text. Compare their file information below.</p>
+    <p>{t.binary}</p>
     <div className="gdrive-binary-comparison">
-      <strong>Local</strong><span>{value.local.exists ? value.local.name : "Deleted"}</span><span>{formatSize(value.local.size)}</span><code>{value.local.md5 || "—"}</code>
-      <strong>Drive</strong><span>{value.remote.exists ? value.remote.name : "Deleted"}</span><span>{formatSize(value.remote.size)}</span><code>{value.remote.md5 || "—"}</code>
+      <strong>{t.local}</strong><span>{value.local.exists ? value.local.name : t.deleted}</span><span>{formatSize(value.local.size)}</span><code>{value.local.md5 || "—"}</code>
+      <strong>{t.remote}</strong><span>{value.remote.exists ? value.remote.name : t.deleted}</span><span>{formatSize(value.remote.size)}</span><code>{value.remote.md5 || "—"}</code>
     </div>
   </div>;
 
-  const lines = lineDiff(before.text ?? "", after.text ?? "");
+  const lines = lineDiff(before.text ?? "", after.text ?? "", undefined, t.unchanged);
   return <div className="gdrive-conflict-comparison">
     <div className="gdrive-diff-toolbar">
-      <div className="gdrive-diff-heading"><span>{beforeLabel}: {before.exists ? before.name : "Deleted"}</span><span>{afterLabel}: {after.exists ? after.name : "Deleted"}</span></div>
-      <div className="gdrive-diff-mode" aria-label="Diff layout">
-        <button type="button" className={viewMode === "unified" ? "active" : ""} onClick={() => selectViewMode("unified")}>Unified</button>
-        <button type="button" className={viewMode === "split" ? "active" : ""} onClick={() => selectViewMode("split")}>Split</button>
+      <div className="gdrive-diff-heading"><span>{beforeLabel}: {before.exists ? before.name : t.deleted}</span><span>{afterLabel}: {after.exists ? after.name : t.deleted}</span></div>
+      <div className="gdrive-diff-mode" aria-label={t.layout}>
+        <button type="button" className={viewMode === "unified" ? "active" : ""} onClick={() => selectViewMode("unified")}>{t.unified}</button>
+        <button type="button" className={viewMode === "split" ? "active" : ""} onClick={() => selectViewMode("split")}>{t.split}</button>
       </div>
     </div>
-    {viewMode === "unified" ? <UnifiedDiff lines={lines} /> : <SplitDiff lines={lines} />}
+    {viewMode === "unified" ? <UnifiedDiff lines={lines} t={t} /> : <SplitDiff lines={lines} t={t} />}
   </div>;
 }
 
-function UnifiedDiff({ lines }: { lines: DiffLine[] }) {
-  return <div className="gdrive-diff" role="table" aria-label="Unified local to Drive differences">
+function UnifiedDiff({ lines, t }: { lines: DiffLine[]; t: ReturnType<typeof messages> }) {
+  return <div className="gdrive-diff" role="table" aria-label={t.unified}>
     {lines.map((line, index) => line.kind === "gap"
       ? <div className="gdrive-diff-gap" key={`gap:${index}`}>⋯ {line.text} ⋯</div>
       : <div className={`gdrive-diff-line is-${line.kind}`} key={`${line.kind}:${index}`}>
@@ -70,8 +72,8 @@ function UnifiedDiff({ lines }: { lines: DiffLine[] }) {
   </div>;
 }
 
-function SplitDiff({ lines }: { lines: DiffLine[] }) {
-  return <div className="gdrive-diff is-split" role="table" aria-label="Split local to Drive differences">
+function SplitDiff({ lines, t }: { lines: DiffLine[]; t: ReturnType<typeof messages> }) {
+  return <div className="gdrive-diff is-split" role="table" aria-label={t.split}>
     {splitDiffRows(lines).map((row, index) => "gap" in row
       ? <div className="gdrive-diff-gap" key={`gap:${index}`}>⋯ {row.gap.text} ⋯</div>
       : <div className="gdrive-diff-split-row" key={`row:${index}`}>
@@ -89,22 +91,23 @@ function SplitDiffCell({ line, side }: { line: DiffLine | null; side: "local" | 
 }
 
 function DriveDiffDialog({ api, path, direction, close }: { api: PluginAPI; path: string; direction: DriveDiffDirection; close: () => void }) {
+  const t = messages(api.language);
   const [comparison, setComparison] = useState<ConflictPreview | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     let cancelled = false;
     void sharedClient(api).fileComparison(path).then((value) => {
       if (!cancelled) setComparison(value);
-    }).catch((caught) => {
-      if (!cancelled) setError(caught instanceof Error ? caught.message : String(caught));
+    }).catch(() => {
+      if (!cancelled) setError(t.diffError);
     });
     return () => { cancelled = true; };
-  }, [api, path]);
+  }, [api, path, t]);
   return <div className="gdrive-diff-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-    <section className="gdrive-diff-dialog" role="dialog" aria-modal="true" aria-label={`Compare ${path} with Google Drive`}>
-      <header><div><strong>Compare with Google Drive</strong><small>{path}</small></div><button type="button" className="secondary" onClick={close}>Close</button></header>
+    <section className="gdrive-diff-dialog" role="dialog" aria-modal="true" aria-label={t.compare + " · " + path}>
+      <header><div><strong>{t.compare}</strong><small>{path}</small></div><button type="button" className="secondary" onClick={close}>{t.close}</button></header>
       <div className="gdrive-diff-dialog-body">
-        {error ? <p className="danger">{error}</p> : comparison ? <DriveComparison value={comparison} direction={direction} /> : <p>Loading local and Drive versions…</p>}
+        {error ? <p className="danger">{error}</p> : comparison ? <DriveComparison language={api.language} value={comparison} direction={direction} /> : <p>{t.loading}</p>}
       </div>
     </section>
   </div>;
@@ -128,7 +131,7 @@ export async function resetFileToDrive(api: PluginAPI, path: string): Promise<vo
 export function installDriveDiffActions(api: PluginAPI): () => void {
   const compareAction = {
     id: "compare-with-google-drive",
-    label: "Compare with Google Drive",
+    label: messages(api.language).compare,
     when: (target: { scope: "workspace" | "files"; isDirectory: boolean }) => target.scope === "workspace" && !target.isDirectory,
     onClick: (target: { path: string }) => openDriveDiffViewer(api, target.path),
   };
