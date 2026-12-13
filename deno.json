@@ -1,5 +1,6 @@
 {
   "imports": {
+    "diff": "./node_modules/diff/libesm/index.js",
     "kiokuflow-sync-core": "./node_modules/kiokuflow-sync-core/dist/index.js",
     "kiokuflow-sync-core/protocol": "./node_modules/kiokuflow-sync-core/dist/protocol/index.js",
     "kiokuflow-sync-core/paths": "./node_modules/kiokuflow-sync-core/dist/paths/index.js",

@@ -56,8 +56,12 @@ function driveClient(api: PluginAPI) {
   return client;
 }
 
+export function listFolderFiles(api: PluginAPI, token: string, folderId: string): Promise<DriveFile[]> {
+  return driveClient(api).listFiles(token, folderId);
+}
+
 export async function listRootFiles(api: PluginAPI, accessToken: string, rootFolderId: string): Promise<DriveFile[]> {
-  return (await driveClient(api).listFiles(accessToken, rootFolderId)).filter(syncableDriveFile);
+  return (await listFolderFiles(api, accessToken, rootFolderId)).filter(syncableDriveFile);
 }
 
 export async function findByName(api: PluginAPI, accessToken: string, rootFolderId: string, name: string): Promise<DriveFile | null> {

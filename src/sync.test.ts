@@ -36,7 +36,7 @@ Deno.test("classifies local, remote, delete, and conflict changes", () => {
   assertEquals(computeStatus([local("notes/a.md", "b")], baseline(), remote()).localChanges, ["notes/a.md"]);
   assertEquals(computeStatus([local("notes/a.md", "a")], baseline(), remote("b")).remoteChanges, ["notes/a.md"]);
   assertEquals(computeStatus([local("notes/a.md", "b")], baseline(), remote("c")).conflicts, [
-    { path: "notes/a.md", id: "id", remoteName: "notes/a.md", kind: "edit" },
+    { path: "notes/a.md", id: "id", remoteName: "notes/a.md", remoteChecksum: "c", kind: "edit" },
   ]);
   assertEquals(computeStatus([], baseline(), remote()).localDeletes, ["notes/a.md"]);
   assertEquals(computeStatus([local("notes/a.md", "a")], baseline(), { lastUpdatedAt: "", files: {} }).remoteDeletes, ["notes/a.md"]);
@@ -45,7 +45,7 @@ Deno.test("classifies local, remote, delete, and conflict changes", () => {
 Deno.test("classifies an untracked file that differs from a same-named remote file", () => {
   const empty: LocalSyncMeta = { workspaceId: "p", lastUpdatedAt: "", files: {}, pathToId: {} };
   assertEquals(computeStatus([local("notes/a.md", "b")], empty, remote()).conflicts, [
-    { path: "notes/a.md", id: "id", remoteName: "notes/a.md", kind: "untracked" },
+    { path: "notes/a.md", id: "id", remoteName: "notes/a.md", remoteChecksum: "a", kind: "untracked" },
   ]);
 });
 
@@ -144,7 +144,7 @@ Deno.test("treats rename-delete races as conflicts", () => {
     files: { id: { name: "notes/renamed.md", md5Checksum: "a", mimeType: "text/markdown", modifiedTime: "" } },
   });
   assertEquals(localDeleteRemoteRename.conflicts, [
-    { path: "notes/a.md", id: "id", remoteName: "notes/renamed.md", kind: "localDeleteRemoteEdit" },
+    { path: "notes/a.md", id: "id", remoteName: "notes/renamed.md", remoteChecksum: "a", kind: "localDeleteRemoteEdit" },
   ]);
 });
 
@@ -575,7 +575,7 @@ Deno.test("a replacement Drive ID is a change, never a deletion of the live path
   assertEquals(status.remoteChanges, ["notes/a.md"]);
   assertEquals(status.remoteDeletes, []);
   assertEquals(computeStatus([local("notes/a.md", "edited")], baseline(), replacement).conflicts,
-    [{ path: "notes/a.md", remoteName: "notes/a.md", id: "newId", kind: "edit" }]);
+    [{ path: "notes/a.md", remoteName: "notes/a.md", id: "newId", remoteChecksum: "new", kind: "edit" }]);
 });
 
 Deno.test("a local rename cannot claim the path of an independently created Drive file", () => {
@@ -629,4 +629,110 @@ Deno.test("pull applies a changed Drive ID and rejects a preview invalidated by 
   assertEquals(result.deleted, 0);
   assertEquals(contents.get("notes/a.md"), "new");
   assertEquals((stored.syncSnapshot as LocalSyncMeta).pathToId, { "notes/a.md": "newId" });
+});
+
+async function conflictFixture(path = "notes/a.md", failHistory = false) {
+  const { files, contents, writes, deleted } = forcePullFixture({ [path]: "local" }, {});
+  const hash = (text: string) => md5Hash(new TextEncoder().encode(text));
+  const file = { ...remote(hash("remote")).files.id, name: path };
+  const stored: Record<string, unknown> = { connection: { workspace: await files.current() } };
+  let registry = JSON.stringify({ lastUpdatedAt: "now", files: { id: file } });
+  const gate = Promise.withResolvers<void>();
+  const log = { version: 1, path, entries: [{ id: "previous", diff: "earlier" }] };
+  const requests: string[] = [];
+  const reply = (payload: unknown, status = 200): HTTPResponse => {
+    const body = typeof payload === "string" ? payload : JSON.stringify(payload);
+    return { status, headers: {}, body, bodyBase64: btoa(body) };
+  };
+  const api: PluginAPI = {
+    language: "en", registerView() {}, workspaceFiles: files,
+    storage: { get: async key => stored[key], set: async (key, value) => { stored[key] = value; }, getAll: async () => stored },
+    network: { request: async req => {
+      const url = new URL(req.url);
+      const query = url.searchParams.get("q") ?? "";
+      const id = url.pathname.split("/").at(-1)!;
+      requests.push(req.method + " " + (query || id));
+      if (query.includes("name='history'")) return reply({ files: [{ id: "history" }] });
+      if (query.includes("name='files'")) return reply({ files: [{ id: "logs" }] });
+      if (query.includes("'logs' in parents")) return reply({ files: [{ id: "log", name: "notes%2Fa.md.history.json" }] });
+      if (query.includes("_sync-meta.json")) return reply({ files: [{ id: "meta", name: "_sync-meta.json" }] });
+      if (query) return reply({ files: [{ id: "id", ...file }] });
+      if (req.method === "PATCH") {
+        if (id === "id") file.md5Checksum = hash(req.body ?? atob(req.bodyBase64!));
+        if (id === "meta") registry = req.body!;
+        if (id === "log") {
+          await gate.promise;
+          if (failHistory) return reply("denied", 403);
+          Object.assign(log, JSON.parse(req.body!));
+        }
+        return reply({ id, ...file });
+      }
+      return reply(id === "meta" ? registry : id === "log" ? log : "remote");
+    } },
+  };
+  const client = new WorkspaceDriveSync(api);
+  Object.defineProperty(client, "tokens", { value: async () => ({ accessToken: "token", rootFolderId: "root" }) });
+  const [conflict] = (await client.status()).conflicts;
+  const resolve = (choice: "local" | "remote", backup = true) => client.resolveConflicts([{ conflict, choice, backup }]);
+  const finish = async () => {
+    gate.resolve();
+    await (client as unknown as { historyQueue: Promise<void> }).historyQueue;
+  };
+  return { files, contents, writes, deleted, log, requests, resolve, finish, file };
+}
+
+Deno.test("Keep local returns before a Drive history append finishes, then removes the temporary backup", async () => {
+  const f = await conflictFixture();
+  assertEquals(await f.resolve("local"), 1);
+  assertEquals(f.contents.get(f.writes[0]), "remote");
+  assertEquals(f.deleted, []);
+  await f.finish();
+  assertEquals(f.log.entries.length, 2);
+  assertEquals(f.log.entries[0].id, "previous");
+  assertEquals(f.log.entries[1].diff.includes("-remote"), true);
+  assertEquals(f.log.entries[1].diff.includes("+local"), true);
+  assertEquals(f.deleted, [f.writes[0]]);
+});
+
+Deno.test("Keep local retains backups on history failure, workspace switches and manual edits", async () => {
+  for (const reason of ["failure", "workspace", "edit"]) {
+    const f = await conflictFixture("notes/a.md", reason === "failure");
+    await f.resolve("local");
+    if (reason === "workspace") f.files.current = async () => ({ id: "p", name: "test", path: "/other" });
+    if (reason === "edit") f.contents.set(f.writes[0], "new backup");
+    await f.finish();
+    assertEquals(f.deleted, []);
+    assertEquals(f.log.entries.length, reason === "failure" ? 1 : 2);
+  }
+});
+
+Deno.test("Keep remote never uploads local content and disabling backups skips the extra download", async () => {
+  const r = await conflictFixture();
+  await r.resolve("remote");
+  await r.finish();
+  assertEquals(r.contents.get("notes/a.md"), "remote");
+  assertEquals(r.contents.get(r.writes[0]), "local");
+  assertEquals(r.requests.filter(q => q.startsWith("PATCH") || q.startsWith("POST")), []);
+  const l = await conflictFixture();
+  await l.resolve("local", false);
+  await l.finish();
+  assertEquals(l.writes, []);
+  assertEquals(l.requests.some(q => q === "GET id" || q.includes("history")), false);
+});
+
+Deno.test("Keep local retains binary backups without creating history", async () => {
+  const f = await conflictFixture("image.png");
+  await f.resolve("local");
+  await f.finish();
+  assertEquals(f.contents.get(f.writes[0]), new TextEncoder().encode("remote").buffer);
+  assertEquals(f.requests.some(q => q.includes("history")), false);
+});
+
+Deno.test("Keep local rejects Drive changes since the conflict preview before uploading", async () => {
+  const f = await conflictFixture();
+  f.file.md5Checksum = "changed";
+  await assertRejects(() => f.resolve("local"), Error, "Drive file changed");
+  // Reconciliation can refresh the registry, but must leave the file untouched.
+  assertEquals(f.requests.filter(q => q.startsWith("PATCH") && q !== "PATCH meta"), []);
+  assertEquals(f.writes, []);
 });

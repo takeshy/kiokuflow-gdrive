@@ -49,6 +49,7 @@ export interface ConflictInfo {
   path: string;
   id: string;
   remoteName: string | null;
+  remoteChecksum?: string;
   kind: ConflictKind;
 }
 

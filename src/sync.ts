@@ -1,3 +1,5 @@
+import { md5Hash, md5HashString } from "kiokuflow-sync-core/hash";
+import { saveConflictHistory, type ConflictEdit } from "./conflictHistory";
 import { createConnection, refreshSession, unlockConnection, type Session, type StoredConnection } from "./auth";
 import { conflictBackupName, createRemote, ensureFolder, isUserExcludedPath, listRootFiles, metaFromFiles, moveRemote, readRemote, readSyncMeta, renameRemote, syncablePath, updateRemote, writeSyncMeta } from "./drive";
 import { guessMimeType, shouldTreatAsBinaryFile } from "kiokuflow-sync-core/files";
@@ -249,7 +251,7 @@ export function computeStatus(inventory: WorkspaceFile[], baseline: LocalSyncMet
     if (!id) {
       const samePath = remoteByName.get(pathKey(local.path, caseInsensitive));
       if (!samePath) localOnly.push(local.path);
-      else if (samePath.file.md5Checksum !== local.md5) conflicts.push({ path: local.path, id: samePath.id, remoteName: samePath.file.name, kind: "untracked" });
+      else if (samePath.file.md5Checksum !== local.md5) conflicts.push({ path: local.path, id: samePath.id, remoteName: samePath.file.name, remoteChecksum: samePath.file.md5Checksum, kind: "untracked" });
       continue;
     }
     const previous = baseline.files[id];
@@ -259,7 +261,7 @@ export function computeStatus(inventory: WorkspaceFile[], baseline: LocalSyncMet
     const remoteChanged = !!previous && !!currentRemote && (previous.md5Checksum !== currentRemote.md5Checksum || pathKey(previous.name, caseInsensitive) !== pathKey(currentRemote.name, caseInsensitive));
     if (!currentRemote) {
       if (localChanged) conflicts.push({ path: local.path, id, remoteName: null, kind: "localEditRemoteDelete" }); else remoteDeletes.push(previous.name);
-    } else if (localChanged && remoteChanged) conflicts.push({ path: local.path, id, remoteName: currentRemote.name, kind: "edit" });
+    } else if (localChanged && remoteChanged) conflicts.push({ path: local.path, id, remoteName: currentRemote.name, remoteChecksum: currentRemote.md5Checksum, kind: "edit" });
     else if (localChanged) localChanges.push(local.path);
     else if (remoteChanged) remoteChanges.push(currentRemote.name);
   }
@@ -267,7 +269,7 @@ export function computeStatus(inventory: WorkspaceFile[], baseline: LocalSyncMet
   for (const { id, previous, currentRemote } of unresolvedBaselineEntries(localIds, baseline, remote)) {
     if (!currentRemote) continue;
     const remoteChanged = previous.md5Checksum !== currentRemote.md5Checksum || previous.name !== currentRemote.name;
-    if (remoteChanged) conflicts.push({ path: previous.name, id, remoteName: currentRemote.name, kind: "localDeleteRemoteEdit" }); else localDeletes.push(previous.name);
+    if (remoteChanged) conflicts.push({ path: previous.name, id, remoteName: currentRemote.name, remoteChecksum: currentRemote.md5Checksum, kind: "localDeleteRemoteEdit" }); else localDeletes.push(previous.name);
   }
   for (const [id, file] of Object.entries(remote.files)) {
     if (!baseline.files[id] && !localByPath.has(pathKey(file.name, caseInsensitive))) remoteOnly.push(file.name);
@@ -276,6 +278,7 @@ export function computeStatus(inventory: WorkspaceFile[], baseline: LocalSyncMet
 }
 
 export class WorkspaceDriveSync {
+  private historyQueue: Promise<void> = Promise.resolve();
   private session: Session | null = null;
   private sessionRefresh: Promise<Session> | null = null;
   constructor(private api: PluginAPI) {
@@ -722,23 +725,31 @@ export class WorkspaceDriveSync {
       if (localByPath.has(path)) await files.update(path, value);
       else await files.create(path, value);
     };
+    const edits: ConflictEdit[] = [];
+    let backupReady: Promise<void> | undefined;
     let backupSequence = 0;
-    const saveLocalBackup = async (path: string, value: string | ArrayBuffer): Promise<void> => {
+    const saveLocalBackup = async (path: string, value: string | ArrayBuffer): Promise<string> => {
       // Backups are deliberately local and excluded from sync. A sequence
       // suffix prevents two resolutions in the same millisecond overwriting.
-      await files.createDirectory(WORKSPACE_FOLDER).catch(() => undefined);
-      await files.createDirectory(backupDirectory).catch(() => undefined);
+      backupReady ??= files.createDirectory(WORKSPACE_FOLDER).catch(() => undefined)
+        .then(() => files.createDirectory(backupDirectory)).catch(() => undefined);
+      await backupReady;
       const base = conflictBackupName(path, new Date());
       const dot = base.lastIndexOf(".");
       const suffix = `-${backupSequence++}`;
       const name = dot > 0 ? `${base.slice(0, dot)}${suffix}${base.slice(dot)}` : `${base}${suffix}`;
-      await files.create(`${backupDirectory}/${name}`, value);
+      const backupPath = `${backupDirectory}/${name}`;
+      await files.create(backupPath, value);
+      return backupPath;
     };
 
     await parallelForEach(resolutions, async ({ conflict: requested, choice, backup = true }) => {
       const conflict = current.get(requested.path);
       if (!conflict || conflict.kind !== requested.kind || conflict.id !== requested.id || conflict.remoteName !== requested.remoteName) throw new Error("Conflict changed. Check again.");
       const remoteFile = remote.files[conflict.id];
+      if (choice === "local" && requested.remoteChecksum && requested.remoteChecksum !== remoteFile?.md5Checksum) {
+        throw new Error("Drive file changed. Check again.");
+      }
 
       if (conflict.kind === "localEditRemoteDelete") {
         if (choice === "local") {
@@ -761,12 +772,23 @@ export class WorkspaceDriveSync {
       } else { // "edit" | "untracked": both sides exist
         if (!remoteFile) return;
         if (choice === "local") {
+          const local = await readLocal(conflict.path);
+          let edit: ConflictEdit | undefined;
           if (backup) {
             const losingRemote = await readRemote(this.api, session.accessToken, conflict.id);
-            await saveLocalBackup(remoteFile.name, isBinaryPath(remoteFile.name) ? losingRemote.buffer : losingRemote.text);
+            const oldContent = isBinaryPath(remoteFile.name) ? losingRemote.buffer : losingRemote.text;
+            const checksum = typeof oldContent === "string" ? md5HashString(oldContent) : md5Hash(new Uint8Array(oldContent));
+            if (remoteFile.md5Checksum && checksum !== remoteFile.md5Checksum) {
+              throw new Error("Drive file changed during download. Check again.");
+            }
+            const backupPath = await saveLocalBackup(remoteFile.name, oldContent);
+            if (typeof oldContent === "string" && typeof local === "string" && remoteFile.name === conflict.path) {
+              edit = { path: conflict.path, oldContent, newContent: local, backupPath };
+            }
           }
           if (remoteFile.name !== conflict.path) await renameRemote(this.api, session.accessToken, conflict.id, conflict.path);
-          await updateRemote(this.api, session.accessToken, conflict.id, await readLocal(conflict.path), mimeType(conflict.path));
+          await updateRemote(this.api, session.accessToken, conflict.id, local, mimeType(conflict.path));
+          if (edit) edits.push(edit);
           touchedRemote = true;
         } else {
           if (backup) await saveLocalBackup(conflict.path, await readLocal(conflict.path));
@@ -780,13 +802,18 @@ export class WorkspaceDriveSync {
 
     let finalRemote = remote;
     if (touchedRemote) {
-      const nextRemote = metaFromFiles(await listRootFiles(this.api, session.accessToken, session.rootFolderId));
-      finalRemote = await writeSyncMeta(this.api, session.accessToken, session.rootFolderId, nextRemote);
+      // writeSyncMeta takes a fresh root listing and merges the registry itself.
+      finalRemote = await writeSyncMeta(this.api, session.accessToken, session.rootFolderId, metaFromFiles([]));
     }
     // Only adopt entries whose bytes actually match. A concurrent local or
     // remote edit after the resolution must stay visible on the next check.
     const nextSnapshot = computeSnapshot(connection.workspace.id, finalRemote, await this.inventory(), baseline, isWindowsWorkspace(connection.workspace));
     await this.api.storage!.set(SNAPSHOT_KEY, nextSnapshot);
+    if (edits.length) {
+      this.historyQueue = this.historyQueue.then(() => saveConflictHistory(
+        this.api, session.accessToken, session.rootFolderId, files, connection.workspace, edits,
+      )).catch(() => { /* Folder unavailable: retain all local backups. */ });
+    }
     return resolved;
   }
 }

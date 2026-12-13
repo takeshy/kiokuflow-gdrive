@@ -15,6 +15,7 @@
     "typescript": "^6.0.0"
   },
   "dependencies": {
+    "diff": "8.0.3",
     "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#173caa7a3508be883579f5fabdf8b7c2cbc7f9a8"
   }
 }

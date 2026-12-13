@@ -32,7 +32,10 @@ kiokuflow Desktopのactive Workspace全体を、kiokuflowが利用するGoogle D
 - Google Docs、Sheets、Slidesなど`application/vnd.google-apps.*`のネイティブファイルは除外（PDF、DOCX、XLSXなど実体を持つexport済みファイルは同期）
 - text/binary、pathを含むflat Drive filename、renameに対応
 - Pullはlocalに未Pushの変更があっても実行可能（該当ファイルはスキップして保持）
-- 両側で変更されたファイルはconflictとしてファイルごとに`Keep local` / `Keep remote`で解消（既定では選ばれなかった側をローカルの`KiokuFlow/conflict-backups/`へタイムスタンプ付きでバックアップ。このフォルダは同期対象外）
+- 両側で変更されたファイルは、ファイルごとに `Keep local` / `Keep remote` で解決します。既定では同期対象外の `KiokuFlow/conflict-backups/` に退避します。
+  - `Keep local` では Drive 版を退避してから上書きします。同じパスのテキストは `history/files/` に差分をバックグラウンドで保存し、逆適用で元の内容を復元でき、保存が成功した場合に限り未変更の退避ファイルを削除します。バイナリや保存失敗時は退避ファイルが残ります。
+  - `Keep remote` ではローカル版を端末内に残し、Drive に送信しません。
+  - `Do not save conflict backups` を選択すると、退避と競合解決時の差分保存を省略します。
 - Driveに同じパスのファイルが複数ある場合は、`Check` → `View all copies`で内容・更新日時・IDを確認し、`Keep this copy`で残すコピーを選択（他のコピーはkiokuflowの`trash`へ退避。ローカルは変更せず、通常のPull/競合解決で反映）
 - Pushによるremote削除はkiokuflowの`trash/`へ移動
 - Pullによるlocal削除は実行前に確認
