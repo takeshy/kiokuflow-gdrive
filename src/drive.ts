@@ -1,6 +1,6 @@
 import { request } from "./transport";
 import { WORKSPACE_FOLDER, LEGACY_WORKSPACE_FOLDER } from "./workspace";
-import { createDriveClient, headersFromRecord, type DriveFile, type DriveHttpResponse } from "kiokuflow-sync-core/drive";
+import { createDriveClient, headersFromRecord, type DriveFile, type DriveHttpResponse, type DriveTransport } from "kiokuflow-sync-core/drive";
 import { buildConflictBackupName } from "kiokuflow-sync-core/conflict";
 import { isGoogleWorkspaceMimeType, isSyncExcludedPath } from "kiokuflow-sync-core/paths";
 import { assertRegistrySnapshot, reconcileSyncMetaWithListing, syncMetaFromDriveFiles } from "kiokuflow-sync-core/protocol";
@@ -34,23 +34,27 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 // shared with kiokuflow web and Obsidian; Desktop's network API is the transport.
 const clients = new WeakMap<PluginAPI, ReturnType<typeof createDriveClient>>();
 
+export function driveTransport(api: PluginAPI): DriveTransport {
+  return async (req): Promise<DriveHttpResponse> => {
+    const response = await request(api, req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: req.body instanceof Uint8Array ? toArrayBuffer(req.body) : req.body,
+    });
+    return {
+      status: response.status,
+      headers: headersFromRecord(response.headers),
+      text: () => Promise.resolve(response.text),
+      json: () => Promise.resolve(response.json),
+      arrayBuffer: () => Promise.resolve(response.arrayBuffer),
+    };
+  };
+}
+
 function driveClient(api: PluginAPI) {
   let client = clients.get(api);
   if (!client) {
-    client = createDriveClient(async (req): Promise<DriveHttpResponse> => {
-      const response = await request(api, req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: req.body instanceof Uint8Array ? toArrayBuffer(req.body) : req.body,
-      });
-      return {
-        status: response.status,
-        headers: headersFromRecord(response.headers),
-        text: () => Promise.resolve(response.text),
-        json: () => Promise.resolve(response.json),
-        arrayBuffer: () => Promise.resolve(response.arrayBuffer),
-      };
-    });
+    client = createDriveClient(driveTransport(api));
     clients.set(api, client);
   }
   return client;
@@ -75,7 +79,8 @@ function findAllByName(api: PluginAPI, accessToken: string, rootFolderId: string
 export async function readRemote(api: PluginAPI, accessToken: string, id: string): Promise<{ text: string; buffer: ArrayBuffer }> {
   const response = await driveClient(api).readFileResponse(accessToken, id);
   const buffer = await response.arrayBuffer();
-  return { text: (await response.text()) || new TextDecoder().decode(buffer), buffer };
+  const text = await response.text();
+  return { get text() { return text || new TextDecoder().decode(buffer); }, buffer };
 }
 
 export function createRemote(api: PluginAPI, accessToken: string, rootFolderId: string, name: string, content: string | ArrayBuffer, mimeType: string): Promise<DriveFile> {

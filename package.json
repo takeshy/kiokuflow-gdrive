@@ -16,6 +16,6 @@
   },
   "dependencies": {
     "diff": "8.0.3",
-    "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#66a549aa2b82370a478070efd18b487518a5703e"
+    "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#8ff4ddcce53ff2a6b03d77ae2144dcbdd2718eb1"
   }
 }

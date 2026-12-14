@@ -7,6 +7,8 @@ export interface WorkspaceFilesAPI {
   current(): Promise<Workspace | null>;
   inventory(): Promise<WorkspaceFile[]>;
   read(path: string): Promise<string>;
+  readChunk?(path: string, offset: number, length: number, expectedSize: number): Promise<string>;
+  writeChunks?(path: string, previous: string, chunks: AsyncIterable<Uint8Array>): Promise<void>;
   readBase64?(path: string): Promise<string>;
   create(path: string, content: string | ArrayBuffer): Promise<void>;
   update(path: string, content: string | ArrayBuffer): Promise<void>;

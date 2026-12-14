@@ -1,3 +1,5 @@
+import { LARGE_FILE_BYTES } from "kiokuflow-sync-core/drive";
+import { pullFile, pushFile, verifyLocal, verifiedLocalChunks } from "./transfer";
 import { messages, ConflictError } from "./i18n";
 import { request } from "./transport";
 import { suggestMerge, mergeInstruction, validatePreview, type MergePreview } from "./markdownMerge";
@@ -288,6 +290,8 @@ export class WorkspaceDriveSync {
     if (!api.workspaceFiles || !api.storage || !api.network) throw new Error("This plugin requires Workspace files, storage, and network APIs from kiokuflow Desktop.");
   }
 
+  private transferToken = async () => (await this.tokens()).accessToken;
+
   isUnlocked(): boolean { return this.session !== null; }
 
   private async workspaceFiles(_expected?: Workspace): Promise<WorkspaceFilesAPI> {
@@ -388,7 +392,7 @@ export class WorkspaceDriveSync {
     const remote = await readSyncMeta(this.api, session.accessToken, session.rootFolderId);
     const current = assertCurrentDuplicate(group, remote, isWindowsWorkspace(connection.workspace));
     const entries = await Promise.all(current.files.map(async ({ id, file }) =>
-      [id, isTextPath(file.name) ? (await readRemote(this.api, session.accessToken, id)).text : "Binary file — compare size and checksum above."] as const));
+      [id, isTextPath(file.name) && !(Number(file.size) > LARGE_FILE_BYTES) ? (await readRemote(this.api, session.accessToken, id)).text : "Binary or large file — compare size and checksum above."] as const));
     return Object.fromEntries(entries);
   }
 
@@ -464,7 +468,7 @@ export class WorkspaceDriveSync {
 
     const local = inventory.find((file) => file.path === conflict.path);
     const remoteFile = remote.files[conflict.id];
-    const binary = Boolean(local?.binary || (remoteFile && isBinaryPath(remoteFile.name)));
+    const binary = Boolean(Number(local?.size) > LARGE_FILE_BYTES || Number(remoteFile?.size) > LARGE_FILE_BYTES || local?.binary || (remoteFile && isBinaryPath(remoteFile.name)));
     const preview: ConflictPreview = {
       binary,
       local: { exists: !!local, name: conflict.path, size: local?.size, md5: local?.md5 },
@@ -495,7 +499,7 @@ export class WorkspaceDriveSync {
       : Object.entries(remote.files).map(([remoteId, file]) => ({ id: remoteId, file }))
         .find(({ file }) => pathKey(file.name, caseInsensitive) === pathKey(path, caseInsensitive));
     const remoteFile = remoteEntry?.file;
-    const binary = Boolean(local?.binary || (remoteFile && isBinaryPath(remoteFile.name)));
+    const binary = Boolean(Number(local?.size) > LARGE_FILE_BYTES || Number(remoteFile?.size) > LARGE_FILE_BYTES || local?.binary || (remoteFile && isBinaryPath(remoteFile.name)));
     const comparison: ConflictPreview = {
       binary,
       local: { exists: !!local, name: local?.path ?? path, size: local?.size, md5: local?.md5 },
@@ -526,12 +530,10 @@ export class WorkspaceDriveSync {
     if (!remoteEntry) {
       if (local) { await files.delete(local.path); result = "deleted"; }
     } else {
-      const content = await readRemote(this.api, session.accessToken, remoteEntry.id);
-      const value = isBinaryPath(remoteEntry.file.name) ? content.buffer : content.text;
       const target = inventory.find((file) => pathKey(file.path, caseInsensitive) === pathKey(remoteEntry.file.name, caseInsensitive));
-      if (local && pathKey(local.path, caseInsensitive) !== pathKey(remoteEntry.file.name, caseInsensitive)) await files.delete(local.path);
-      if (target) { await files.update(target.path, value); result = "updated"; }
-      else { await files.create(remoteEntry.file.name, value); result = "created"; }
+      await pullFile(this.api, files, this.transferToken, remoteEntry.id, remoteEntry.file, target);
+      if (local && local !== target) await files.delete(local.path);
+      result = target ? "updated" : "created";
     }
     await this.saveSnapshot(connection.workspace, remote, await this.inventory(), baseline);
     return result;
@@ -587,9 +589,10 @@ export class WorkspaceDriveSync {
         if (!id || !renamedIds.has(id)) summary.skipped++;
         return;
       }
-      const content = await readVerifiedFile(files, local);
-      if (action.upload === "update" && id) { await updateRemote(this.api, activeSession.accessToken, id, content, mimeType(local.path)); summary.updated++; }
-      else { await createRemote(this.api, activeSession.accessToken, activeSession.rootFolderId, local.path, content, mimeType(local.path)); summary.created++; }
+      const updateId = action.upload === "update" ? id : undefined;
+      await pushFile(this.api, files, this.transferToken, activeSession.rootFolderId, local, updateId);
+      if (updateId) summary.updated++;
+      else summary.created++;
     }, 5);
     if (status.localDeletes.length) {
       // Resolve delete targets by id, not by looking `pathToId[name]` back up:
@@ -637,11 +640,9 @@ export class WorkspaceDriveSync {
         const local = localByPath.get(key(file.name));
         if (local && file.md5Checksum && local.md5 === file.md5Checksum) summary.skipped++;
         else {
-          const session = await this.tokens();
-          const content = await readRemote(this.api, session.accessToken, id);
-          const value = isBinaryPath(file.name) ? content.buffer : content.text;
-          if (local) { await files.update(local.path, value); summary.updated++; }
-          else { await files.create(file.name, value); summary.created++; }
+          await pullFile(this.api, files, this.transferToken, id, file, local);
+          if (local) summary.updated++;
+          else summary.created++;
         }
         completed++;
         onProgress?.({ phase: "pull", completed, total: entries.length, path: file.name });
@@ -694,15 +695,9 @@ export class WorkspaceDriveSync {
         }
         if (local?.md5 === file.md5Checksum) summary.skipped++;
         else {
-          const activeSession = await this.tokens();
-          const content = await readRemote(this.api, activeSession.accessToken, id);
-          const value = isBinaryPath(file.name) ? content.buffer : content.text;
-          if (local) {
-            await readVerifiedFile(workspaceFiles, { ...local, path: file.name });
-            await workspaceFiles.update(file.name, value);
-            summary.updated++;
-          }
-          else { await workspaceFiles.create(file.name, value); summary.created++; }
+          await pullFile(this.api, workspaceFiles, this.transferToken, id, file, local && { ...local, path: file.name });
+          if (local) summary.updated++;
+          else summary.created++;
         }
         completed++;
         onProgress?.({ phase: "pull", completed, total: files.length, path: file.name });
@@ -718,7 +713,7 @@ export class WorkspaceDriveSync {
         if (remotePaths.has(pathKey(path, caseInsensitive))) continue;
         const local = localByPath.get(pathKey(path, caseInsensitive));
         if (!local) continue;
-        await readVerifiedFile(workspaceFiles, local);
+        await verifyLocal(workspaceFiles, local);
         await workspaceFiles.delete(local.path); summary.deleted++; deleted++;
         onProgress?.({ phase: "delete", completed: deleted, total: status.remoteDeletes.length, path });
       }
@@ -756,7 +751,7 @@ export class WorkspaceDriveSync {
     const edits: ConflictEdit[] = [];
     let backupReady: Promise<void> | undefined;
     let backupSequence = 0;
-    const saveLocalBackup = async (path: string, value: string | ArrayBuffer): Promise<string> => {
+    const backupTarget = async (path: string): Promise<string> => {
       // Backups are deliberately local and excluded from sync. A sequence
       // suffix prevents two resolutions in the same millisecond overwriting.
       backupReady ??= files.createDirectory(WORKSPACE_FOLDER).catch(() => undefined)
@@ -766,9 +761,12 @@ export class WorkspaceDriveSync {
       const dot = base.lastIndexOf(".");
       const suffix = `-${backupSequence++}`;
       const name = dot > 0 ? `${base.slice(0, dot)}${suffix}${base.slice(dot)}` : `${base}${suffix}`;
-      const backupPath = `${backupDirectory}/${name}`;
-      await files.create(backupPath, value);
-      return backupPath;
+      return `${backupDirectory}/${name}`;
+    };
+    const saveLocalBackup = async (path: string, value: string | ArrayBuffer): Promise<string> => {
+      const target = await backupTarget(path);
+      await files.create(target, value);
+      return target;
     };
 
     const t = messages(this.api.language);
@@ -780,7 +778,38 @@ export class WorkspaceDriveSync {
         throw new ConflictError(t.changed);
       }
 
-      if (merge) {
+      const localFile = localByPath.get(conflict.path);
+      if (Number(localFile?.size) > LARGE_FILE_BYTES || Number(remoteFile?.size) > LARGE_FILE_BYTES) {
+        if (merge) throw new ConflictError(t.changed);
+        if (choice === "local") {
+          if (!localFile && conflict.kind !== "localDeleteRemoteEdit") throw new ConflictError(t.changed);
+          if (!localFile) {
+            const trash = await ensureFolder(this.api, session.accessToken, session.rootFolderId, "trash");
+            await moveRemote(this.api, session.accessToken, conflict.id, session.rootFolderId, trash);
+          } else {
+            if (remoteFile && backup) {
+              await pullFile(this.api, files, this.transferToken, conflict.id, remoteFile, undefined, await backupTarget(remoteFile.name));
+            }
+            if (remoteFile && remoteFile.name !== localFile.path) await renameRemote(this.api, session.accessToken, conflict.id, localFile.path);
+            await pushFile(this.api, files, this.transferToken, session.rootFolderId, localFile, remoteFile ? conflict.id : undefined);
+          }
+          touchedRemote = true;
+        } else {
+          if (backup && localFile) {
+            if (localFile.size <= LARGE_FILE_BYTES) await saveLocalBackup(localFile.path, await readLocal(localFile.path));
+            else {
+              if (!files.writeChunks) throw new Error("Update KiokuFlow Desktop for large workspace backups.");
+              await files.writeChunks(await backupTarget(localFile.path), "", verifiedLocalChunks(files, localFile));
+            }
+          }
+          const samePath = localFile && remoteFile && pathKey(localFile.path, isWindowsWorkspace(connection.workspace)) === pathKey(remoteFile.name, isWindowsWorkspace(connection.workspace));
+          if (remoteFile) await pullFile(this.api, files, this.transferToken, conflict.id, remoteFile, samePath ? localFile : localByPath.get(remoteFile.name));
+          if (localFile && !samePath) {
+            await verifyLocal(files, localFile);
+            await files.delete(localFile.path);
+          }
+        }
+      } else if (merge) {
         if (choice !== "local" || conflict.kind !== "edit" || remoteFile?.name !== conflict.path ||
             !requested.remoteChecksum || !/\.(?:md|markdown)$/i.test(conflict.path)) throw new ConflictError(t.changed);
         const local = await readLocal(conflict.path);

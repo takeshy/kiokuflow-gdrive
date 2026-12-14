@@ -69,3 +69,49 @@ Deno.test("writeSyncMeta keeps sharing state and Google Workspace entries", asyn
   assertEquals(written.files.doc1.webViewLink, "https://drive.google.com/x");
   assertEquals(written.files.gdoc.name, "Planning");
 });
+
+import { pullFile, pushFile } from "./transfer.ts";
+import { DRIVE_CHUNK_BYTES } from "kiokuflow-sync-core/drive";
+import type { WorkspaceFilesAPI } from "./types.ts";
+
+Deno.test("pull and push above 64 MiB use bounded Workspace and Drive requests", async () => {
+  const size = 64 * 1024 * 1024 + 1;
+  const block = new Uint8Array(DRIVE_CHUNK_BYTES);
+  const md5 = "279f6c15a48c009464bece2b1bb75a70"; // 64 MiB + one zero byte
+  const base64 = btoa("\0".repeat(DRIVE_CHUNK_BYTES));
+  const local = {path:"blob.zip", size, md5, binary:true, modTime:1, createdTime:1};
+  const remote = {...existingMeta.files.doc1, name:local.path, size:String(size), md5Checksum:md5};
+  let received = 0;
+  let sent = 0;
+  const files = {
+    async writeChunks(path: string, previous: string, chunks: AsyncIterable<Uint8Array>) {
+      assertEquals([path, previous], [local.path, ""]);
+      for await (const chunk of chunks) {
+        assertEquals(chunk.length, Math.min(size - received, DRIVE_CHUNK_BYTES));
+        received += chunk.length;
+      }
+    },
+    async readChunk(_path: string, offset: number, length: number, expectedSize: number) {
+      assertEquals(expectedSize, size);
+      assertEquals(offset, sent);
+      return length === 1 ? "AA==" : base64;
+    },
+  } as WorkspaceFilesAPI;
+  const {api} = driveMock();
+  api.network!.request = async (req): Promise<HTTPResponse> => {
+    const empty = {body:"", bodyBase64:"", headers:{}};
+    if (req.method === "GET") {
+      const end = Math.min(received + DRIVE_CHUNK_BYTES, size) - 1;
+      assertEquals(req.headers!.Range, `bytes=${received}-${end}`);
+      return {...empty, status:206, headers:{"content-range":`bytes ${received}-${end}/${size}`}, bodyBase64:received === end ? "AA==" : base64};
+    }
+    if (req.method === "PATCH") return {...empty, status:200, headers:{location:"https://www.googleapis.com/upload/test"}};
+    assertEquals(req.method, "PUT");
+    sent += atob(req.bodyBase64!).length;
+    return sent === size ? {...empty, status:200, body:JSON.stringify({...remote,id:"id"})}
+      : {...empty, status:308, headers:{range:`bytes=0-${sent-1}`}};
+  };
+  await pullFile(api, files, async () => "token", "id", remote);
+  await pushFile(api, files, async () => "token", "root", local, "id");
+  assertEquals([received, sent], [size, size]);
+});

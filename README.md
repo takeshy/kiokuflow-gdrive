@@ -28,6 +28,7 @@ Google Drive との同期で同じノートが両方で編集されていたら�
 
 - 1つのDesktop Workspaceを1つのkiokuflow Driveルートへ固定して接続
 - Office 文書や ZIP などの同期には Workspace のバイナリ読み出し API（`readBase64`）が必要です。送信前にファイルサイズと MD5 を照合し、読み出せない場合や内容が変わった場合は送信を中止します。
+- 20 MiBを超えるファイルは、Desktopの分割読み書きAPI（`readChunk`、`writeChunks`）を使って4 MiBずつ転送します。受信時は一時保存用の空き容量が必要です。旧Desktopでは新規受信は96 MiBまで、送信は64 MiBまでです。大容量ファイルの同期には本体も更新してください。
 - 確認画面を開いた後に同期対象が変わった場合は、もう一度差分を確認してください。リネーム先に別のファイルがあるときは、先に重複しない名前に変更してください。
 - Workspaceのファイルツリーに表示される通常ファイルを同期
 - `.git/`、`.llm-hub/`、`node_modules/`、kiokuflow system files/foldersは除外
