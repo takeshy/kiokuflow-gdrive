@@ -1,6 +1,6 @@
 {
   "name": "kiokuflow-gdrive",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "private": true,
   "type": "module",
   "scripts": {
@@ -16,6 +16,6 @@
   },
   "dependencies": {
     "diff": "8.0.3",
-    "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#8ff4ddcce53ff2a6b03d77ae2144dcbdd2718eb1"
+    "kiokuflow-sync-core": "github:takeshy/kiokuflow-sync-core#bc9df4af49279a608cd2939bcaed77b7fa726211"
   }
 }
